@@ -2,6 +2,8 @@ package v5
 
 import (
 	"context"
+	"reflect"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -13,6 +15,74 @@ import (
 
 func calvinTestTx(id string, accesses ...tx.AccessItem) tx.SignedTransaction {
 	return tx.SignedTransaction{TxID: id, AccessList: accesses}
+}
+
+func TestStrictSyntheticTransferDeclaresBoundSenderAndReceiverBootstrap(t *testing.T) {
+	const sender = "client_s0_1"
+	const receiver = "receiver_s0"
+	const seed = "17:s0"
+	declared := []tx.AccessItem{{Key: "asset:1", Mode: tx.AccessReadWrite, UpdateSemantics: "set"}}
+	items, _, _, err := tx.Generate(tx.GenerateOptions{
+		Count: 1, Sender: sender, Receiver: receiver, Seed: seed, Value: 1,
+		StateKeys: []string{"asset:1"}, AccessList: syntheticSignedAccessList(sender, receiver, declared),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacy := items[0]
+	legacy.Payload = "v5_cross:s1"
+	block := realblock.Block{ShardID: "s0", Height: 1}
+	serial := execution.NewSerialExecutor()
+	_, legacyDelta := serial.ExecuteTransaction(block, calvinExecutionItem(legacy), nil, 0)
+	if err := calvinValidateActualAccess(legacy, legacyDelta); err == nil || !strings.Contains(err.Error(), "undeclared read balance:"+legacy.Sender) {
+		t.Fatalf("expected legacy declaration to miss the bound sender, got %v", err)
+	}
+	_, privateKey := tx.DeterministicKeyPair(seed + ":" + sender)
+	validateOptME := func(item tx.SignedTransaction, delta execution.TxDelta) error {
+		return validateOptMEV23ObservedAccessCoverage(realblock.Block{TxList: []tx.SignedTransaction{item}}, []execution.TxDelta{delta})
+	}
+	for _, test := range []struct {
+		executorID string
+		validate   func(tx.SignedTransaction, execution.TxDelta) error
+	}{
+		{calvinStatefulExecutorID, calvinValidateActualAccess},
+		{calvinStatelessExecutorID, calvinValidateActualAccess},
+		{optmeStatefulExecutorID, validateOptME},
+		{optmeStatelessExecutorID, validateOptME},
+		{porygonBlockExecutorID, porygonValidateActualAccess},
+	} {
+		t.Run(test.executorID, func(t *testing.T) {
+			corrected := legacy
+			bindStrictSyntheticTransferAccess(&corrected, test.executorID, declared)
+			if err := tx.Sign(&corrected, privateKey); err != nil {
+				t.Fatal(err)
+			}
+			if err := tx.Verify(corrected); err != nil {
+				t.Fatal(err)
+			}
+			receipt, delta := serial.ExecuteTransaction(block, corrected, nil, 0)
+			if err := test.validate(corrected, delta); err != nil || !receipt.Success {
+				t.Fatalf("corrected transfer failed exact signed-access validation: %v %+v", err, receipt)
+			}
+			if delta.WriteSet["nonce:"+receiver] != "0" || !reflect.DeepEqual(legacyDelta.WriteSet, delta.WriteSet) {
+				t.Fatalf("synthetic transfer writes changed: legacy=%v corrected=%v", legacyDelta.WriteSet, delta.WriteSet)
+			}
+			if corrected.AccessListSource != boundSyntheticTransferAccessSource || corrected.AccessListSchema != "" {
+				t.Fatalf("missing source marker or unexpected execution schema: %+v", corrected)
+			}
+		})
+	}
+	other := legacy
+	bindStrictSyntheticTransferAccess(&other, "serial_block_executor", declared)
+	if !reflect.DeepEqual(other, legacy) {
+		t.Fatal("legacy synthetic serial transactions must preserve their existing signed input")
+	}
+	declaredDelta := []tx.AccessItem{{Key: "market:1", Mode: tx.AccessCommutativeDelta, Delta: 1}}
+	pureDelta := tx.SignedTransaction{AccessList: declaredDelta}
+	bindStrictSyntheticTransferAccess(&pureDelta, calvinStatefulExecutorID, declaredDelta)
+	if !reflect.DeepEqual(pureDelta, tx.SignedTransaction{AccessList: declaredDelta}) {
+		t.Fatal("pure synthetic deltas must preserve their original access declaration")
+	}
 }
 
 func TestCalvinSharedReadersAreReadyTogether(t *testing.T) {

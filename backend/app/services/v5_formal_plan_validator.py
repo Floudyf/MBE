@@ -1062,6 +1062,8 @@ class ValidatedFormalPlan:
 
 
 def validate_request(payload: V5FormalRunRequest, *, allow_blocked_rows: bool = False) -> ValidatedFormalPlan:
+    if payload.plan.base_spec.v6_management is not None or "v6_delay_events" in payload.plan.base_spec.fault_policy:
+        raise FormalPlanValidationError("use V6 scenario.events for dynamic experiments")
     if payload.execution_backend != payload.plan.base_spec.execution_backend:
         raise FormalPlanValidationError("execution_backend must match plan.base_spec.execution_backend")
     if payload.execution_backend != "real_cluster":

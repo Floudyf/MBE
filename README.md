@@ -2,6 +2,35 @@
 
 MBE is evolving from a local modular research-chain runtime toward a fully plugin-driven real experiment platform for metaverse blockchain research.
 
+## V6 Research Workbench
+
+The V6 workbench uses the existing real-cluster runtime and formal RunGroup
+store. It provides versioned experiment preview, typed parameter scans,
+certified management committee rotation and observed network-delay scenarios.
+V5 experiment entry points and historical formats remain available.
+
+Start the backend with `python -m uvicorn backend.app.main:app --host 127.0.0.1 --port 8000`
+and start the frontend from `frontend` with `npm.cmd run dev`. The
+[experiment contract and CLI](docs/v6_experiment_kernel.md) describe the
+sample management experiment. See the [V6 architecture](docs/mbe_v6_architecture.md)
+for setup, safety assumptions, migration and verification.
+
+On Windows, run `start_mbe.bat` from the repository root and open
+`http://127.0.0.1:5173/`. Stop the backend with `stop_mbe_backend.bat`
+after its active experiments finish. For a separate checkout, run
+`start_mbe.bat -BackendPort 8007 -FrontendPort 5177` and stop that
+backend with `stop_mbe_backend.bat -Port 8007`.
+The [full-stack acceptance record](docs/mbe_v6_fullstack_acceptance.md) maps
+the 19 design references to the browser, APIs, runtime and test evidence.
+
+### ReCon committee research
+
+Open **方法设计 → 控制平面方法 → 内置委员会方法** to configure ReCon in
+the existing workbench. Choose the business method independently. See the
+[reproduction dossier](docs/reproductions/recon/source_lock.md),
+[offline model commands](docs/reproductions/recon/offline_results.md), and
+[real-cluster evidence](docs/reproductions/recon/real_results.md).
+
 Current implemented baseline: V5.1 Real Plugin-Driven Multi-Process Multi-Shard Runtime, with React + FastAPI, reusable `V3SavedConfig` method templates, V3 simulation, V4 historical realism smoke, and a V5 local `real_cluster` backend.
 Latest runtime capability: signed transactions with sender/public-key binding, per-node mempool, localhost TCP P2P, PBFT-style quorum commit, deterministic execution, persistent state/block/receipt/tx-index storage, state-root consistency, cross-shard state machine evidence, real P2P relay-certificate evidence, real P2P fault delay/drop evidence, BlockEmulator CSV-to-signed-tx bridge, backend V4 realism API, and frontend Realism Mode controls.
 Stable baseline: V3-final remains preserved as the light-runtime and formal experiment-console baseline.
@@ -278,6 +307,12 @@ From the repository root, run:
 ```
 
 The script checks `.venv` and `frontend/node_modules`, starts backend/frontend PowerShell windows, and opens the local frontend when services are ready.
+
+Double-click `stop_mbe_backend.bat` in the same checkout to stop the backend
+when its console is unavailable. The script checks the loopback listener,
+checkout virtual environment, and active experiment status before stopping.
+The frontend stays open. Run `stop_mbe_backend.bat -CheckOnly` to verify the
+backend without stopping it.
 
 ## Artifact Downloads
 

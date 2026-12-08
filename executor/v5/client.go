@@ -345,6 +345,7 @@ func SubmitWorkload(ctx context.Context, plan Plan, outDir string) error {
 			err = genErr
 			if err == nil {
 				item = generated[0]
+				bindStrictSyntheticTransferAccess(&item, plugins.BlockExecutor.ID(), record.AccessList)
 				item.Payload = payload
 				if (bindExecutionRouting || plugins.Routing.ID() == porygonRoutingID) && record.RoutePlanDigest != "" {
 					routing := tx.ExecutionRoutingMetadata{SenderID: item.Sender, ReceiverID: item.Receiver, RoutingEpoch: record.RoutingEpoch, RoutingOrdinal: record.RoutingOrdinal, ExecutionShard: executionShard, RoutingReason: firstNonEmpty(record.RoutingReason, route.Reason), RoutePlanDigest: record.RoutePlanDigest, RouteBatchSequence: record.RouteBatchSequence, RouteBatchTransactionCount: record.RouteBatchTransactionCount, RouteBatchShardTransactionCount: record.RouteBatchShardTransactionCount, ConsensusExecutionPredecessorOrdinals: append([]uint64(nil), record.ConsensusExecutionPredecessorOrdinals...), ConsensusOrderingPredecessorOrdinals: append([]uint64(nil), record.ConsensusOrderingPredecessorOrdinals...), ConsensusExecutionDepth: record.ConsensusExecutionDepth, ConsensusExecutionRound: record.ConsensusExecutionRound, ConsensusWindowSequence: record.ConsensusWindowSequence, ConsensusWindowStartBatchSequence: record.ConsensusWindowStartBatchSequence, ConsensusWindowEndBatchSequence: record.ConsensusWindowEndBatchSequence, ConsensusWindowRouteBatchCount: record.ConsensusWindowRouteBatchCount, ConsensusWindowTransactionCount: record.ConsensusWindowTransactionCount, ConsensusWindowShardTransactionCount: record.ConsensusWindowShardTransactionCount, ConsensusWindowCriticalPath: record.ConsensusWindowCriticalPath, PredictedRemoteReads: record.PredictedRemoteReads, PredictedRemoteWrites: record.PredictedRemoteWrites, StateVersions: append([]tx.StateVersionDependency(nil), record.StateVersions...), ControlPolicy: record.ControlPolicy, LogicalDomains: append([]string(nil), record.LogicalDomains...), Local: record.Local, Bridge: record.Bridge, FrontierDigest: record.FrontierDigest}
@@ -1477,6 +1478,32 @@ func syntheticSignedAccessList(sender, receiver string, declared []tx.AccessItem
 	accessList := tx.DefaultTransferAccessList(sender, receiver)
 	accessList = append(accessList, declared...)
 	return accessList
+}
+
+const boundSyntheticTransferAccessSource = "mbe_synthetic_bound_transfer_v1"
+
+func bindStrictSyntheticTransferAccess(item *tx.SignedTransaction, executorID string, declared []tx.AccessItem) {
+	switch executorID {
+	case calvinStatefulExecutorID, calvinStatelessExecutorID, optmeStatefulExecutorID, optmeStatelessExecutorID, porygonBlockExecutorID:
+	default:
+		return
+	}
+	if isPureCommutativeDeltaAccess(declared) {
+		return
+	}
+	// These executors require actual accesses to stay within the signed list.
+	// Generate has now bound the client sender alias to its public-key address.
+	accesses := tx.DefaultTransferAccessList(item.Sender, item.Receiver)
+	receiverNonce := "nonce:" + strings.TrimSpace(item.Receiver)
+	for index := range accesses {
+		if accesses[index].Key == receiverNonce {
+			// SerialExecutor initializes a missing receiver nonce on first touch.
+			accesses[index].Mode = tx.AccessReadWrite
+			accesses[index].UpdateSemantics = "set"
+		}
+	}
+	item.AccessList = append(accesses, declared...)
+	item.AccessListSource = boundSyntheticTransferAccessSource
 }
 
 func isPureCommutativeDeltaAccess(items []tx.AccessItem) bool {

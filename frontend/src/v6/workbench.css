@@ -1,0 +1,322 @@
+.v6-workbench,
+.v6-experiment-controls {
+  min-width: 0;
+}
+
+.v6-research-card,
+.v6-evidence {
+  display: grid;
+  gap: 0.75rem;
+  align-content: start;
+}
+
+.v6-research-card h3,
+.v6-research-card p,
+.v6-experiment-controls h4 {
+  margin: 0;
+}
+
+.v6-research-card .section-heading {
+  align-items: flex-start;
+}
+
+.v6-experiment-controls {
+  display: grid;
+  gap: 0.85rem;
+}
+
+.v6-field-grid,
+.v6-scan-axis {
+  display: grid;
+  gap: 0.75rem;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 11rem), 1fr));
+}
+
+.v6-field-grid label,
+.v6-scan-axis label,
+.v6-run-search label,
+.v6-evidence label {
+  min-width: 0;
+  display: grid;
+  gap: 0.35rem;
+  text-align: left;
+}
+
+.v6-field-grid :is(input, select),
+.v6-scan-axis :is(input, select),
+.v6-run-search input,
+.v6-evidence select {
+  width: 100%;
+  min-width: 0;
+}
+
+.v6-scan {
+  border-top: 1px solid var(--line);
+  padding-top: 0.75rem;
+}
+
+.v6-scan summary {
+  cursor: pointer;
+  font-weight: 650;
+}
+
+.v6-scan[open] > :not(summary) {
+  margin-top: 0.75rem;
+}
+
+.v6-scan-axis,
+.v6-run-search {
+  align-items: end;
+}
+
+.v6-run-search {
+  display: grid;
+  grid-template-columns: minmax(0, 24rem) auto;
+  justify-content: start;
+  gap: 0.75rem;
+  margin-bottom: 1rem;
+}
+
+.v6-preview-identity {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.75rem 1.25rem;
+  font-size: 0.85rem;
+  color: var(--muted);
+}
+
+.v6-preview-identity code {
+  overflow-wrap: anywhere;
+}
+
+.v6-evidence {
+  border-top: 1px solid var(--line);
+  padding-top: 1rem;
+}
+
+.v6-evidence :is(code, pre) {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+@media (max-width: 600px) {
+  .v6-run-search {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .v6-research-card .section-heading {
+    flex-wrap: wrap;
+  }
+}
+
+.v6-composer .experiment-condition-grid {
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 11rem), 1fr));
+}
+
+.wb-management-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 31rem), 1fr));
+  gap: 1rem;
+}
+
+.wb-committee-baselines,
+.wb-committee-composer {
+  display: grid;
+  gap: 1rem;
+  min-width: 0;
+}
+
+.wb-committee-baselines {
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 19rem), 1fr));
+}
+
+.wb-committee-composer {
+  grid-template-columns: minmax(0, 3fr) minmax(19rem, 2fr);
+  align-items: start;
+}
+
+.wb-committee-fields {
+  min-inline-size: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+
+.wb-committee-method-family {
+  container-type: inline-size;
+}
+
+.method-family.wb-committee-method-family > h4 {
+  padding: 0.45rem 0.65rem;
+  border: 1px solid var(--line);
+  border-radius: 0.35rem;
+  background: var(--surface-soft, #f3f8ff);
+}
+
+.selectable-card-grid.wb-committee-method-choices {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+
+@container (width < 23rem) {
+  .selectable-card-grid.wb-committee-method-choices {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+.wb-committee-method-choices .method-choice-card strong {
+  padding-right: 1.75rem;
+}
+
+.wb-committee-fields :is(input:not([type="checkbox"]), select) {
+  min-height: 2rem;
+  border: 1px solid var(--line);
+  border-radius: 0.35rem;
+  padding: 0.25rem 0.45rem;
+  color: inherit;
+  background: #fff;
+}
+
+.wb-committee-analysis .wb-facts,
+.wb-committee-composer .wb-facts {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 10rem), 1fr));
+  gap: 0.55rem;
+  margin-bottom: 0.65rem;
+}
+
+.wb-committee-analysis .wb-fact,
+.wb-committee-composer .wb-fact {
+  min-height: 0;
+  padding: 0.65rem 0.8rem;
+}
+
+.v6-field-grid .wb-committee-trace {
+  display: flex;
+  align-items: end;
+}
+
+.v6-field-grid .wb-committee-trace input {
+  width: auto;
+}
+
+.wb-committee-chart-scroll {
+  overflow-x: auto;
+}
+
+.wb-committee-chart-scroll svg {
+  display: block;
+  width: 100%;
+  min-width: 38rem;
+  max-width: 65rem;
+}
+
+.wb-committee-chart-axis line {
+  stroke: var(--line);
+}
+
+.wb-committee-chart-axis text,
+text.wb-committee-chart-axis {
+  font-size: 11px;
+  fill: var(--muted);
+}
+
+.wb-committee-swatch {
+  display: inline-block;
+  width: 0.65rem;
+  height: 0.65rem;
+  margin-right: 0.35rem;
+  border-radius: 50%;
+}
+
+@media (max-width: 1120px) {
+  .wb-committee-composer {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+.wb-management-card {
+  display: grid;
+  justify-items: start;
+  gap: 0.6rem;
+  min-width: 0;
+}
+
+.wb-management-card > .wb-panel-heading {
+  align-self: start;
+  width: 100%;
+}
+
+.wb-management-card :is(h3, p) {
+  margin: 0;
+}
+
+.wb-method-flow {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.375rem;
+  align-items: center;
+  margin: 0;
+  list-style: none;
+  padding: 0;
+}
+
+.wb-method-flow li:not(.wb-method-arrow) {
+  border: 1px solid var(--line);
+  border-radius: 0.4rem;
+  padding: 0.375rem 0.65rem;
+}
+
+.wb-method-arrow {
+  color: var(--muted);
+}
+
+.wb-management-fault {
+  margin: 0;
+  min-width: 0;
+}
+
+.wb-management-fault button {
+  margin-top: 0.75rem;
+}
+
+.wb-membership-heatmap td[data-active="true"] {
+  background: #e5f3eb;
+  color: #175336;
+  font-weight: 650;
+}
+
+.wb-research-trend circle {
+  fill: #315c83;
+}
+
+.wb-research-threshold {
+  stroke: #ac5c23;
+  stroke-dasharray: 5 3;
+}
+
+.wb-score-filter {
+  max-width: 14rem;
+}
+
+.v6-preview-identity {
+  align-items: center;
+}
+
+.v6-event-editor {
+  min-width: 44rem;
+}
+
+.v6-event-editor td {
+  vertical-align: top;
+}
+
+.v6-event-fields {
+  display: grid;
+  gap: 0.5rem;
+}
+
+.v6-event-fields label {
+  display: grid;
+  gap: 0.35rem;
+  text-align: left;
+}

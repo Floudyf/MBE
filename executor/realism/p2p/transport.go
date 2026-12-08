@@ -191,12 +191,18 @@ func (t *Transport) handleConn(ctx context.Context, conn net.Conn) {
 		// same connection. Ordinary gossip, PBFT and state lanes are unchanged.
 		if msg.MessageType == MessageTXGossip && msg.FromNode == ClientAdmissionOriginV1 {
 			receipt := ClientAdmissionReceiptV1{ReferenceMessageID: msg.MessageID, Accepted: handlerErr == nil}
-			if handlerErr != nil { receipt.Reason = handlerErr.Error() }
+			if handlerErr != nil {
+				receipt.Reason = handlerErr.Error()
+			}
 			ack, ackErr := NewEnvelope(MessageClientAdmissionAckV1, t.NodeID, ClientAdmissionOriginV1, msg.ShardID, 0, 0, 0, receipt)
 			if ackErr == nil {
-				_ = conn.SetWriteDeadline(time.Now().Add(5*time.Second))
-				ackErr = Encode(conn, ack)
+				_ = conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
+				var bytesWritten int
+				bytesWritten, ackErr = encodeWithCount(conn, ack)
 				_ = conn.SetWriteDeadline(time.Time{})
+				if ackErr == nil {
+					t.Log.recordAdmissionAck(bytesWritten)
+				}
 			}
 			if ackErr != nil {
 				t.Log.Add(NetworkLogEntry{Timestamp: time.Now().UnixMilli(), NodeID: t.NodeID, PeerID: msg.FromNode, Direction: "client_admission_ack_v1", MessageType: msg.MessageType, MessageID: msg.MessageID, Success: false, Error: ackErr.Error()})
@@ -269,10 +275,11 @@ func (t *Transport) send(ctx context.Context, peerID string, msg MessageEnvelope
 				}
 			}
 		}
+		var envelopeBytes int
 		if err == nil {
 			outbound.mu.Lock()
 			_ = outbound.conn.SetWriteDeadline(time.Now().Add(2 * time.Second))
-			err = Encode(outbound.conn, msg)
+			envelopeBytes, err = encodeWithCount(outbound.conn, msg)
 			outbound.mu.Unlock()
 		}
 		if resourceDoneV2 != nil {
@@ -282,7 +289,7 @@ func (t *Transport) send(ctx context.Context, peerID string, msg MessageEnvelope
 			return ctx.Err()
 		}
 		if err == nil {
-			t.Log.Add(NetworkLogEntry{Timestamp: time.Now().UnixMilli(), NodeID: t.NodeID, PeerID: peerID, Direction: direction, MessageType: msg.MessageType, MessageID: msg.MessageID, Height: msg.Height, View: msg.View, Sequence: msg.Sequence, Bytes: len(msg.Payload), Success: true, LatencyMS: time.Since(start).Milliseconds()})
+			t.Log.Add(NetworkLogEntry{Timestamp: time.Now().UnixMilli(), NodeID: t.NodeID, PeerID: peerID, Direction: direction, MessageType: msg.MessageType, MessageID: msg.MessageID, Height: msg.Height, View: msg.View, Sequence: msg.Sequence, Bytes: len(msg.Payload), Success: true, LatencyMS: time.Since(start).Milliseconds(), envelopeBytes: envelopeBytes})
 			return nil
 		}
 		t.dropOutbound(peerID, outbound, outboundByPeer)

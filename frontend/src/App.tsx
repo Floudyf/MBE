@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { lazy, Suspense, useEffect, useMemo, useRef, useState } from "react";
 
 import {
   API_BASE_URL,
@@ -53,10 +53,22 @@ import RunStageFlow from "./components/experiment/RunStageFlow";
 import RealismModePanel from "./components/v4/RealismModePanel";
 import V3ComposerPage from "./pages/V3ComposerPage";
 import RealClusterWorkbench from "./components/v5/RealClusterWorkbench";
-import V5FormalRunPage from "./pages/V5FormalRunPage";
-import V5ResultsPage from "./pages/V5ResultsPage";
-import V5MethodDesignPage from "./pages/V5MethodDesignPage";
 import V5WorkloadLibraryPage from "./pages/WorkloadLibraryPage";
+import ResearchOverview from "./v6/ResearchOverview";
+import RunCenter from "./v6/RunCenter";
+import { getV6Capabilities, type ManagementSelection, type V6Capabilities, type V6ExperimentRequest } from "./v6/api";
+import WorkspaceProjects from "./v6/WorkspaceProjects";
+import { ArchivePage, ControlPlanePage, EnvironmentPage, ResourcesPage } from "./v6/WorkspacePages";
+import { PageHeading, Pill, TabRow } from "./v6/Workbench";
+import { CommitteeRunPanel, CommitteeSimulationPage, type SimulationConfig, type SimulationEntry } from "./v6/CommitteeSimulation";
+import { composerKindKey, recentResearchObject } from "./v6/experimentDraft";
+import { listWorkspaceProjects, type WorkspaceProject, type WorkspaceTemplate } from "./v6/workspaceApi";
+import "./v6/workbench.css";
+import "./v6/workbench-shell.css";
+
+const V5FormalRunPage = lazy(() => import("./pages/V5FormalRunPage"));
+const V5ResultsPage = lazy(() => import("./pages/V5ResultsPage"));
+const V5MethodDesignPage = lazy(() => import("./pages/V5MethodDesignPage"));
 
 type PageId =
   | "overview"
@@ -76,7 +88,16 @@ type PageId =
   | "boundaries"
   | "developer"
   | "advanced"
-  | "v5design";
+  | "v5design"
+  | "research"
+  | "v6experiment"
+  | "v6committee"
+  | "runcenter"
+  | "projects"
+  | "resources"
+  | "archive"
+  | "environment"
+  | "controlplane";
 
 const defaultCustomForm: V1CustomRunRequest = {
   workload: "asset_hotspot_v1",
@@ -130,7 +151,15 @@ const primaryNavGroups: { title: string; items: { id: PageId; label: string }[] 
       { id: "runs", label: "③ 结果与产物" },
     ],
   },
-  { title: "数据", items: [{ id: "workloads", label: "负载库" }] },
+  { title: "公共资源", items: [{ id: "workloads", label: "负载库" }] },
+  {
+    title: "研究工作台",
+    items: [
+      { id: "research", label: "研究总览" },
+      { id: "v6experiment", label: "实验编排" },
+      { id: "runcenter", label: "运行中心" },
+    ],
+  },
   {
     title: "系统",
     items: [
@@ -140,10 +169,58 @@ const primaryNavGroups: { title: string; items: { id: PageId; label: string }[] 
   },
 ];
 
+const workbenchNavigation: { id: PageId; label: string; icon: string }[] = [
+  { id: "research", label: "平台总览", icon: "▦" },
+  { id: "projects", label: "研究项目", icon: "▱" },
+  { id: "v5design", label: "方法设计", icon: "◇" },
+  { id: "v6experiment", label: "实验编排", icon: "☷" },
+  { id: "runcenter", label: "运行中心", icon: "▷" },
+  { id: "runs", label: "结果分析", icon: "▥" },
+  { id: "resources", label: "资源管理", icon: "▤" },
+  { id: "archive", label: "实验档案", icon: "▣" },
+  { id: "environment", label: "运行环境 / 边界", icon: "⚙" },
+];
+
+const legacyWorkspace = new URLSearchParams(window.location.search).get("workspace") === "legacy";
+const extraPages: PageId[] = ["overview", "single", "ablation", "dual", "protocol", "sweep", "calibration", "v5realcluster", "developer", "controlplane", "v6committee"];
+
+function pageFromLocation(): PageId {
+  const query = new URLSearchParams(window.location.search);
+  const page = query.get("page");
+  if (!legacyWorkspace && page === "v6experiment" && query.get("kind") === "committee_simulation") return "v6committee";
+  const known = [...workbenchNavigation.map(({ id }) => id), ...primaryNavGroups.flatMap(({ items }) => items.map(({ id }) => id)), ...navGroups.flatMap(({ items }) => items.map(({ id }) => id)), ...extraPages];
+  return known.find((id) => id === page) ?? (legacyWorkspace ? "v5design" : "research");
+}
+
 function App() {
-  const [activePage, setActivePage] = useState<PageId>("v5design");
+  const [activePage, setActivePage] = useState<PageId>(pageFromLocation);
+  const [researchEntry, setResearchEntry] = useState<string>(() => {
+    const kind = new URLSearchParams(window.location.search).get("kind");
+    return kind === "joint" ? "management_committee" : kind === "transaction" ? "transaction_processing" : recentResearchObject(window.localStorage.getItem("mbe.v6ProjectId") ?? undefined);
+  });
+  const [simulationEntry, setSimulationEntry] = useState<SimulationEntry>({ kind: "draft" });
+  const [simulationToken, setSimulationToken] = useState(0);
+  const [committeeRun, setCommitteeRun] = useState(() => new URLSearchParams(window.location.search).get("committee") || "");
+  const [showCommitteeRuns, setShowCommitteeRuns] = useState(Boolean(committeeRun));
+  const [committeeAnalysis, setCommitteeAnalysis] = useState(() => new URLSearchParams(window.location.search).get("result_kind") === "committee_simulation");
+  const [showCommitteeArchive, setShowCommitteeArchive] = useState(false);
+  const [initialManagementMethod, setInitialManagementMethod] = useState<ManagementSelection>();
+  const [initialTemplate, setInitialTemplate] = useState<WorkspaceTemplate>();
+  const [archiveConfig, setArchiveConfig] = useState<{ groupId: string; experiment: V6ExperimentRequest }>();
+  const [composerStorageError, setComposerStorageError] = useState("");
+  const [projects, setProjects] = useState<WorkspaceProject[]>([]);
+  const [projectsError, setProjectsError] = useState("");
+  const [projectRevision, setProjectRevision] = useState(0);
+  const [storedProjectId, setProjectId] = useState(() => window.localStorage.getItem("mbe.v6ProjectId") ?? "");
+  const activeProject = projects.find(({ id }) => id === storedProjectId);
+  const projectId = storedProjectId || undefined;
+  const [v6PreferredMethodId, setV6PreferredMethodId] = useState("");
+  const [capabilities, setCapabilities] = useState<V6Capabilities | null>(null);
+  const [capabilityError, setCapabilityError] = useState("");
+  const [capabilityRevision, setCapabilityRevision] = useState(0);
   const [preferredMethodId, setPreferredMethodId] = useState(() => window.localStorage.getItem("mbe.v5PreferredMethodId") ?? "");
-  const [preferredGroupId, setPreferredGroupId] = useState(() => window.localStorage.getItem("mbe.v5FormalRunGroupId") ?? "");
+  const [preferredGroupId, setPreferredGroupId] = useState(() => new URLSearchParams(window.location.search).get("group") ?? (legacyWorkspace ? window.localStorage.getItem("mbe.v5FormalRunGroupId") ?? "" : ""));
+  const [initialResultTab, setInitialResultTab] = useState<"artifacts" | undefined>(() => new URLSearchParams(window.location.search).get("view") === "artifacts" ? "artifacts" : undefined);
   const legacyLoadedRef = useRef(false);
   const [v1Stages, setV1Stages] = useState<V1StageStatus[]>([]);
   const [workloads, setWorkloads] = useState<V1WorkloadOption[]>([]);
@@ -172,10 +249,75 @@ function App() {
   const [legacyBusy, setLegacyBusy] = useState("");
   const [legacyError, setLegacyError] = useState("");
   const [designDirty, setDesignDirty] = useState(false);
-  const [pendingPage, setPendingPage] = useState<PageId | null>(null);
+  const [pendingNavigation, setPendingNavigation] = useState<(() => void) | null>(null);
   const [designSaveRequestToken, setDesignSaveRequestToken] = useState(0);
 
   useEffect(() => { if (isLegacyPage(activePage) && !legacyLoadedRef.current) { legacyLoadedRef.current = true; void loadAll(); } }, [activePage]);
+
+  useEffect(() => {
+    if (legacyWorkspace) return;
+    const controller = new AbortController();
+    void listWorkspaceProjects({ archived: false }, controller.signal).then(({ items }) => {
+      setProjects(items);
+      setProjectsError("");
+    }).catch((caught) => {
+      if (!controller.signal.aborted) setProjectsError(errorMessage(caught));
+    });
+    return () => controller.abort();
+  }, [projectRevision]);
+
+  useEffect(() => {
+    if (legacyWorkspace) return;
+    const url = new URL(window.location.href);
+    url.searchParams.set("page", activePage);
+    if (activePage === "v6experiment") url.searchParams.set("kind", researchEntry === "management_committee" ? "joint" : "transaction");
+    else if (activePage === "v6committee") url.searchParams.set("kind", "committee_simulation");
+    else url.searchParams.delete("kind");
+    if (activePage === "runs" && committeeAnalysis) url.searchParams.set("result_kind", "committee_simulation");
+    else url.searchParams.delete("result_kind");
+    if (committeeRun && (activePage === "runs" && committeeAnalysis || activePage === "runcenter" && showCommitteeRuns)) url.searchParams.set("committee", committeeRun);
+    else url.searchParams.delete("committee");
+    window.history.replaceState(null, "", url);
+  }, [activePage, researchEntry, committeeAnalysis, committeeRun, showCommitteeRuns]);
+
+  useEffect(() => {
+    if (activePage !== "v6experiment") return;
+    try { window.localStorage.setItem(composerKindKey(projectId), researchEntry); }
+    catch { /* The composer reports storage failures for the draft itself. */ }
+  }, [activePage, projectId, researchEntry]);
+
+  function selectProject(id: string) {
+    if (activePage === "v6experiment" && !canLeaveComposer()) return;
+    setProjectId(id);
+    setCommitteeRun("");
+    setSimulationEntry({ kind: "draft" });
+    setInitialManagementMethod(undefined);
+    setInitialTemplate(undefined);
+    setArchiveConfig(undefined);
+    setV6PreferredMethodId("");
+    setPreferredGroupId("");
+    setInitialResultTab(undefined);
+    syncRunLocation("");
+    if (id) window.localStorage.setItem("mbe.v6ProjectId", id);
+    else window.localStorage.removeItem("mbe.v6ProjectId");
+  }
+
+  function canLeaveComposer() {
+    return !composerStorageError || window.confirm("实验草稿无法写入浏览器存储。确定离开当前草稿？");
+  }
+
+  const needsCapabilities = activePage === "research" || activePage === "v6experiment" || activePage === "controlplane" || activePage === "resources" || activePage === "archive";
+  useEffect(() => {
+    if (!needsCapabilities || capabilities) return;
+    const controller = new AbortController();
+    setCapabilityError("");
+    void getV6Capabilities(controller.signal)
+      .then(setCapabilities)
+      .catch((caught) => {
+        if (!controller.signal.aborted) setCapabilityError(errorMessage(caught));
+      });
+    return () => controller.abort();
+  }, [needsCapabilities, capabilities, capabilityRevision]);
 
   const runnableV2 = useMemo(() => ({
     dual: backends.some((item) => item.backend_type === "local_virtual" && item.status === "runnable"),
@@ -183,6 +325,90 @@ function App() {
     sweep: sweeps.some((item) => item.id === "v2_baseline_sweep"),
     calibration: calibrations.some((item) => item.id === "v2_synthetic_calibration_sample"),
   }), [backends, protocols, sweeps, calibrations]);
+
+  function openResults(groupId: string, initialTab?: "artifacts") {
+    setCommitteeAnalysis(false);
+    setPreferredGroupId(groupId);
+    setInitialResultTab(initialTab);
+    syncRunLocation(groupId, initialTab);
+    window.localStorage.setItem("mbe.v5FormalRunGroupId", groupId);
+    setActivePage("runs");
+  }
+
+  function syncRunLocation(groupId: string, view?: "artifacts") {
+    if (legacyWorkspace) return;
+    const url = new URL(window.location.href);
+    if (groupId) url.searchParams.set("group", groupId);
+    else url.searchParams.delete("group");
+    if (view) url.searchParams.set("view", view);
+    else url.searchParams.delete("view");
+    window.history.replaceState(null, "", url);
+  }
+
+  function openCommitteeSimulation(entry: SimulationEntry = { kind: "draft" }) {
+    navigate("v6committee", () => {
+      setSimulationEntry(entry);
+      setSimulationToken((previous) => previous + 1);
+    });
+  }
+
+  const restoreCommitteeSimulation = (config: SimulationConfig) => openCommitteeSimulation({ kind: "restore", config });
+  const selectSimulationMethod = (modelId: string) => openCommitteeSimulation({ kind: "method", modelId });
+
+  function openCommitteeRun(id: string) {
+    setCommitteeRun(id);
+    setShowCommitteeRuns(true);
+    navigate("runcenter");
+  }
+
+  function openCommitteeResults(id: string) {
+    navigate("runs", () => { setCommitteeRun(id); setCommitteeAnalysis(true); });
+  }
+
+  function openResearchExperiment(researchObject?: string, managementMethod?: ManagementSelection) {
+    if (activePage === "v6experiment" && !canLeaveComposer()) return;
+    navigate("v6experiment", () => {
+      setV6PreferredMethodId("");
+      setResearchEntry(researchObject ?? recentResearchObject(projectId));
+      setInitialManagementMethod(managementMethod);
+      setInitialTemplate(undefined);
+      setArchiveConfig(undefined);
+    });
+  }
+
+  function openV6WithMethod(configId: string) {
+    setDesignDirty(false);
+    setV6PreferredMethodId(configId);
+    setResearchEntry("transaction_processing");
+    setInitialManagementMethod(undefined);
+    setInitialTemplate(undefined);
+    setArchiveConfig(undefined);
+    setActivePage("v6experiment");
+  }
+
+  function openTemplate(template: WorkspaceTemplate) {
+    if (template.kind === "committee_simulation") { restoreCommitteeSimulation(template.payload as unknown as SimulationConfig); return; }
+    navigate("v6experiment", () => {
+      setV6PreferredMethodId("");
+      const payload = template.payload;
+      const scenario = payload.scenario as V6ExperimentRequest["scenario"] | undefined;
+      const joint = template.kind === "management_method" || Boolean(scenario?.management || payload.management);
+      setResearchEntry(typeof payload.research_object === "string" ? payload.research_object : joint ? "management_committee" : recentResearchObject(projectId));
+      setInitialManagementMethod(undefined);
+      setInitialTemplate(template);
+      setArchiveConfig(undefined);
+    });
+  }
+
+  function openArchivedExperiment(groupId: string, experiment: V6ExperimentRequest) {
+    navigate("v6experiment", () => {
+      setV6PreferredMethodId("");
+      setResearchEntry(experiment.research_object);
+      setInitialManagementMethod(undefined);
+      setInitialTemplate(undefined);
+      setArchiveConfig({ groupId, experiment });
+    });
+  }
 
   async function loadAll() {
     try {
@@ -229,9 +455,11 @@ function App() {
     }
   }
 
-  function navigate(page: PageId) {
-    if (activePage === "v5design" && designDirty && page !== "v5design") { setPendingPage(page); return; }
-    setActivePage(page);
+  function navigate(page: PageId, prepare?: () => void) {
+    const enter = () => { prepare?.(); setActivePage(page); };
+    if (activePage === "v5design" && designDirty && page !== "v5design") { setPendingNavigation(() => enter); return; }
+    if (activePage === "v6experiment" && page !== "v6experiment" && !canLeaveComposer()) return;
+    enter();
   }
 
   function openRunWithMethod(configId: string) {
@@ -353,21 +581,44 @@ function App() {
     }));
   }
 
-  return <div className="final-shell">
-    <aside className="final-sidebar" data-testid="primary-navigation">
-      <div className="brand-block"><span>MBE</span><strong>元宇宙区块链实验平台</strong><small>实验设计 → 运行实验 → 结果与产物</small></div>
+  return <div className={legacyWorkspace ? "final-shell" : "mbe-v6-shell"}>
+    {legacyWorkspace ? <aside className="final-sidebar" data-testid="primary-navigation">
+      <div className="brand-block"><span>MBE</span><strong>元宇宙区块链实验平台</strong><small>方法、实验、运行与证据</small></div>
       {primaryNavGroups.map((group) => <nav key={group.title} aria-label={group.title}>
         <p>{group.title}</p>
-        {group.items.map((item) => <button key={item.id} type="button" className={activePage === item.id ? "nav-active" : ""} onClick={() => navigate(item.id)}>{item.label}</button>)}
+        {group.items.map((item) => <button key={item.id} type="button" className={activePage === item.id ? "nav-active" : ""} onClick={() => item.id === "v6experiment" ? openResearchExperiment() : navigate(item.id)}>{item.label}</button>)}
       </nav>)}
-    </aside>
-    <main className="final-main">
-      <header className="final-topbar">
+    </aside> : <aside className="wb-sidebar" data-testid="primary-navigation">
+      <div className="wb-brand"><span aria-hidden="true" className="wb-brand-mark">M</span><div><strong>MBE</strong><small>区块链实验平台</small></div></div>
+      <nav aria-label="工作台">
+        {workbenchNavigation.map((item) => {
+          const current = item.id === activePage || (item.id === "v5design" && activePage === "controlplane") || (item.id === "v6experiment" && activePage === "v6committee");
+          return <button key={item.id} type="button" className={current ? "nav-active" : ""} aria-current={current ? "page" : undefined}
+            onClick={() => item.id === "v6experiment" && activePage !== item.id ? openResearchExperiment() : navigate(item.id)}>
+            <span className="wb-nav-icon" aria-hidden="true">{item.icon}</span>{item.label}
+          </button>;
+        })}
+      </nav>
+      <div className="wb-sidebar-footer">MBE V6 · 研究工作台</div>
+    </aside>}
+    <main className={legacyWorkspace ? "final-main" : "wb-main"}>
+      {legacyWorkspace ? <header className="final-topbar">
         <div><p className="eyebrow">当前后端：{API_BASE_URL}</p><h1>{pageTitle(activePage)}</h1></div>
         {isLegacyPage(activePage) && <button type="button" onClick={loadAll}>刷新历史平台状态</button>}
-      </header>
+      </header> : <header className="wb-topbar">
+        <label className="wb-topbar-select"><span>当前项目</span><select aria-label="当前项目" value={projectId ?? ""} onChange={(event) => selectProject(event.target.value)}>
+          <option value="">所有项目</option>{projects.map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}
+        </select></label>
+        <button type="button" className="wb-secondary" onClick={() => navigate("projects")}>管理项目</button>
+        {projectsError && <span className="wb-muted" role="status">项目服务不可用</span>}
+        <div className="wb-topbar-status"><Pill tone="blue">本地研究环境</Pill></div>
+      </header>}
+      <div className={legacyWorkspace ? undefined : "wb-content"}>
+      {!legacyWorkspace && (isLegacyPage(activePage) || ["boundaries", "runexperiment", "workloads"].includes(activePage)) &&
+        <PageHeading title={pageTitle(activePage)} actions={<><button type="button" className="wb-secondary" onClick={() => navigate("environment")}>运行环境 / 边界</button>{isLegacyPage(activePage) && <button type="button" className="wb-secondary" onClick={loadAll}>刷新历史平台状态</button>}</>} />}
       {isLegacyPage(activePage) && legacyBusy && <p className="notice">{legacyBusy}</p>}
       {isLegacyPage(activePage) && legacyError && <p className="file-error">{legacyError}</p>}
+      <Suspense fallback={<p role="status" className="wb-muted">正在加载工作区…</p>}>
       {activePage === "overview" && <OverviewPage runnableV2={runnableV2} setActivePage={setActivePage} fabricSmokeStatus={fabricSmokeStatus} />}
       {activePage === "single" && <SingleChainPage form={customForm} setForm={setCustomForm} presets={presets} workloads={workloads} fabricTrace={fabricTrace} customSummary={customSummary} customFiles={customFiles} customMessage={customMessage} applyPreset={applyPreset} runSingleChain={runSingleChain} />}
       {activePage === "ablation" && <AblationPage rows={sweepRows} files={sweepFiles} report={v1Report} runAblationSweep={runAblationSweep} />}
@@ -375,18 +626,84 @@ function App() {
       {activePage === "protocol" && <ProtocolPage protocols={protocols} result={v2Result} artifacts={v2Artifacts} runProtocolReplay={runProtocolReplay} />}
       {activePage === "sweep" && <SweepPage sweeps={sweeps} sweepId={sweepId} setSweepId={setSweepId} result={v2Result as V2SweepRunResponse | null} artifacts={v2Artifacts} runSweepExperiment={runSweepExperiment} />}
       {activePage === "calibration" && <CalibrationPage calibrations={calibrations} calibrationId={calibrationId} setCalibrationId={setCalibrationId} fabricSmokeStatus={fabricSmokeStatus} refreshFabricSmoke={refreshFabricSmoke} result={v2Result as V2CalibrationRunResponse | null} artifacts={v2Artifacts} runCalibrationExperiment={runCalibrationExperiment} />}
-      {activePage === "v5design" && <V5MethodDesignPage onDirtyChange={setDesignDirty} saveRequestToken={designSaveRequestToken} onSaveRequestHandled={(token) => setDesignSaveRequestToken((current) => current === token ? 0 : current)} onOpenRun={openRunWithMethod} />}
+      {!legacyWorkspace && (activePage === "v5design" || activePage === "controlplane") && <>
+        <PageHeading title="方法设计" description="选择、配置和复用交易处理及委员会方法。" />
+        <TabRow label="方法类型" active={activePage} tabs={[{ id: "v5design", label: "交易处理方法" }, { id: "controlplane", label: "委员会方法" }]} onSelect={navigate} />
+      </>}
+      {activePage === "v5design" && <>
+        <V5MethodDesignPage workbench={!legacyWorkspace} onDirtyChange={setDesignDirty} saveRequestToken={designSaveRequestToken} onSaveRequestHandled={(token) => setDesignSaveRequestToken((current) => current === token ? 0 : current)} onOpenRun={openRunWithMethod} onOpenV6={openV6WithMethod} />
+      </>}
       {activePage === "v3composer" && <V3ComposerPage onRunCompleted={(runId) => { void refreshRuns(runId); }} onNextToRunExperiment={() => setActivePage("runexperiment")} />}
-      {activePage === "runexperiment" && <V5FormalRunPage preferredMethodId={preferredMethodId} onPreferredMethodConsumed={() => { setPreferredMethodId(""); window.localStorage.removeItem("mbe.v5PreferredMethodId"); }} onPreferredMethodUnavailable={() => { setPreferredMethodId(""); window.localStorage.removeItem("mbe.v5PreferredMethodId"); }} onOpenResults={(groupId) => { setPreferredGroupId(groupId); window.localStorage.setItem("mbe.v5FormalRunGroupId", groupId); setActivePage("runs"); }} />}
+      {activePage === "runexperiment" && <V5FormalRunPage preferredMethodId={preferredMethodId} onPreferredMethodConsumed={() => { setPreferredMethodId(""); window.localStorage.removeItem("mbe.v5PreferredMethodId"); }} onPreferredMethodUnavailable={() => { setPreferredMethodId(""); window.localStorage.removeItem("mbe.v5PreferredMethodId"); }} onOpenResults={openResults} />}
+      {activePage === "research" && <ResearchOverview capabilities={capabilities} error={capabilityError} projectId={projectId} projects={projects}
+        onRetry={() => setCapabilityRevision((value) => value + 1)} onCompose={openResearchExperiment} onOpenResults={openResults}
+        onOpenProjects={() => navigate("projects")} onOpenRunCenter={() => navigate("runcenter")} onOpenEnvironment={() => navigate("environment")} />}
+      {!legacyWorkspace && (activePage === "v6experiment" || activePage === "v6committee") && <TabRow label="实验方式"
+        active={activePage === "v6committee" ? "simulation" : researchEntry === "management_committee" ? "joint" : "transaction"}
+        tabs={[{ id: "transaction", label: "交易处理实验" }, { id: "simulation", label: "委员会仿真" }, { id: "joint", label: "委员会与业务联合实验" }]}
+        onSelect={(type) => {
+          if (type === "simulation") { if (activePage !== "v6committee") openCommitteeSimulation(); }
+          else {
+            const object = type === "joint" ? "management_committee" : "transaction_processing";
+            if (activePage !== "v6experiment" || researchEntry !== object) openResearchExperiment(object);
+          }
+        }} />}
+      {activePage === "v6experiment" && <V5FormalRunPage key={`${projectId ?? ""}/${researchEntry}/${initialManagementMethod ? JSON.stringify(initialManagementMethod) : ""}/${initialTemplate?.id ?? ""}/${archiveConfig?.groupId ?? ""}`} preferredMethodId={v6PreferredMethodId}
+        onPreferredMethodConsumed={() => setV6PreferredMethodId("")}
+        onPreferredMethodUnavailable={() => setV6PreferredMethodId("")} v6={{
+        initialResearchObject: researchEntry, onResearchObjectChange: legacyWorkspace ? undefined : (object) => { if (object !== researchEntry) openResearchExperiment(object); },
+        initialManagementMethod, initialTemplate, initialExperiment: archiveConfig?.experiment, projectId, capabilities, capabilityError,
+        initialStep: archiveConfig || initialTemplate?.kind === "draft" ? "review"
+          : initialTemplate?.kind === "topology" || initialTemplate?.kind === "scenario" ? initialTemplate.kind
+          : initialManagementMethod || initialTemplate?.kind === "management_method" ? "method" : undefined,
+        onExit: () => navigate("research"),
+        onStorageError: setComposerStorageError,
+        onStart: (groupId) => { setShowCommitteeRuns(false); setPreferredGroupId(groupId); syncRunLocation(groupId); setActivePage("runcenter"); },
+      }} />}
+      {activePage === "v6committee" && <CommitteeSimulationPage key={`${projectId ?? ""}/${simulationToken}`} projectId={projectId}
+        entry={simulationEntry} onStart={openCommitteeRun} onBack={legacyWorkspace ? () => navigate("controlplane") : undefined} />}
+      {activePage === "runcenter" && <>
+        {!legacyWorkspace && <div className="wb-actions" aria-label="运行类型">
+          <button type="button" className="wb-secondary" aria-pressed={!showCommitteeRuns} onClick={() => setShowCommitteeRuns(false)}>真实集群</button>
+          <button type="button" className="wb-secondary" aria-pressed={showCommitteeRuns} onClick={() => setShowCommitteeRuns(true)}>委员会仿真</button>
+        </div>}
+        {showCommitteeRuns && !legacyWorkspace ? <CommitteeRunPanel key={projectId ?? ""} initialRun={committeeRun} projectId={projectId} onRestore={restoreCommitteeSimulation} onOpenResults={openCommitteeResults} />
+          : <RunCenter key={projectId ?? ""} initialGroupId={preferredGroupId} projectId={projectId} onOpenResults={openResults} onCompose={openResearchExperiment} />}
+      </>}
       {activePage === "v5realcluster" && <RealClusterWorkbench />}
       {activePage === "v4realism" && <RealismModePanel />}
-      {activePage === "runs" && <V5ResultsPage preferredGroupId={preferredGroupId} />}
+      {activePage === "runs" && <>
+        {!legacyWorkspace && <><PageHeading title="结果分析" description="查看实验结果、策略对照与原始证据。" />
+          <TabRow label="结果类型" active={committeeAnalysis ? "simulation" : "real"}
+            tabs={[{ id: "real", label: "真实集群" }, { id: "simulation", label: "委员会仿真" }]}
+            onSelect={(type) => setCommitteeAnalysis(type === "simulation")} /></>}
+        {committeeAnalysis && !legacyWorkspace ? <CommitteeRunPanel key={projectId ?? ""} analysis projectId={projectId} initialRun={committeeRun} onSelectRun={setCommitteeRun} onRestore={restoreCommitteeSimulation} />
+          : <V5ResultsPage key={projectId ?? ""} workbench={!legacyWorkspace} projectId={projectId} preferredGroupId={preferredGroupId} initialTab={initialResultTab} />}
+      </>}
+      {activePage === "projects" && <WorkspaceProjects projectId={projectId} onSelectProject={selectProject} onChange={() => setProjectRevision((value) => value + 1)} onOpenResults={openResults} onOpenTemplate={openTemplate} />}
+      {activePage === "resources" && <ResourcesPage projectId={projectId} capabilities={capabilities} error={capabilityError}
+        onApplyTemplate={openTemplate} onSimulate={selectSimulationMethod} onCompose={(selection) => openResearchExperiment("management_committee", selection)} />}
+      {activePage === "archive" && <>
+        <div className="wb-actions" aria-label="档案运行类型">
+          <button type="button" className="wb-secondary" aria-pressed={!showCommitteeArchive} onClick={() => setShowCommitteeArchive(false)}>真实集群</button>
+          <button type="button" className="wb-secondary" aria-pressed={showCommitteeArchive} onClick={() => setShowCommitteeArchive(true)}>委员会仿真</button>
+        </div>
+        {showCommitteeArchive ? <CommitteeRunPanel key={projectId ?? ""} archive projectId={projectId} onRestore={restoreCommitteeSimulation} onOpenResults={openCommitteeResults} />
+          : <ArchivePage key={projectId ?? ""} projectId={projectId} capabilities={capabilities} onOpenResults={(id) => openResults(id, "artifacts")} onOpenConfiguration={openArchivedExperiment} />}
+      </>}
+      {activePage === "environment" && <EnvironmentPage legacyLinks={[
+        ["真实性边界详情", () => navigate("boundaries")], ["历史平台与高级工具", () => navigate("advanced")],
+        ["旧版实验运行", () => navigate("runexperiment")], ["历史实验产物", () => navigate("artifacts")],
+      ]} />}
+      {activePage === "controlplane" && <ControlPlanePage key={projectId ?? ""} embedded={!legacyWorkspace} capabilities={capabilities} error={capabilityError} projectId={projectId} onBack={() => navigate("v5design")} onSimulate={selectSimulationMethod} onCompose={(selection) => openResearchExperiment("management_committee", selection)} />}
       {activePage === "artifacts" && <RunHistoryPage runs={v2Runs} selectedRunId={selectedRunId} artifacts={selectedArtifacts} selectRun={selectRun} refreshRuns={() => refreshRuns()} />}
       {activePage === "workloads" && <V5WorkloadLibraryPage />}
       {activePage === "boundaries" && <BoundariesPage />}
       {activePage === "developer" && <DeveloperPage traceSources={traceSources} backends={backends} protocols={protocols} sweeps={sweeps} calibrations={calibrations} v1Stages={v1Stages} />}
       {activePage === "advanced" && <AdvancedPage setActivePage={navigate} traceSources={traceSources} backends={backends} protocols={protocols} sweeps={sweeps} calibrations={calibrations} v1Stages={v1Stages} />}
-      {pendingPage && <div className="modal-backdrop" role="dialog" aria-modal="true" aria-label="未保存方法设计"><article className="final-card"><h2>当前方法设计尚未保存</h2><p>直接离开后，运行实验不会使用这些修改。</p><div className="button-row"><button type="button" onClick={() => { setDesignSaveRequestToken((value) => value + 1); setPendingPage(null); }}>保存并进入运行实验</button><button type="button" onClick={() => { const target = pendingPage; setDesignDirty(false); setPendingPage(null); setActivePage(target); }}>放弃修改并离开</button><button type="button" className="v3-secondary-button" onClick={() => setPendingPage(null)}>继续编辑</button></div></article></div>}
+      </Suspense>
+      {pendingNavigation && <div className="modal-backdrop" role="dialog" aria-modal="true" aria-label="未保存方法设计"><article className="final-card"><h2>当前方法设计尚未保存</h2><p>直接离开后，运行实验不会使用这些修改。</p><div className="button-row"><button type="button" onClick={() => { setDesignSaveRequestToken((value) => value + 1); setPendingNavigation(null); }}>保存并进入运行实验</button><button type="button" onClick={() => { setDesignDirty(false); setPendingNavigation(null); pendingNavigation(); }}>放弃修改并离开</button><button type="button" className="v3-secondary-button" onClick={() => setPendingNavigation(null)}>继续编辑</button></div></article></div>}
+      </div>
     </main>
   </div>;
 }
@@ -684,7 +1001,8 @@ function BackendBadge({ backendType }: { backendType: string }) {
 }
 
 function pageTitle(page: PageId): string {
-  return primaryNavGroups.flatMap((group) => group.items).find((item) => item.id === page)?.label ?? (page === "v4realism" ? "V4 真实性验证详情" : "平台总览");
+  const title = legacyWorkspace ? undefined : workbenchNavigation.find((item) => item.id === page)?.label;
+  return title ?? primaryNavGroups.flatMap((group) => group.items).find((item) => item.id === page)?.label ?? (page === "v4realism" ? "V4 真实性验证详情" : "平台总览");
 }
 
 function isLegacyPage(page: PageId): boolean {

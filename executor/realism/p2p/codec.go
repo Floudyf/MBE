@@ -8,14 +8,23 @@ import (
 )
 
 func Encode(w io.Writer, msg MessageEnvelope) error {
+	_, err := encodeWithCount(w, msg)
+	return err
+}
+
+func encodeWithCount(w io.Writer, msg MessageEnvelope) (int, error) {
 	payload, err := json.Marshal(msg)
 	if err != nil {
-		return fmt.Errorf("encode p2p message: %w", err)
+		return 0, fmt.Errorf("encode p2p message: %w", err)
 	}
-	if _, err := w.Write(append(payload, '\n')); err != nil {
-		return fmt.Errorf("write p2p message: %w", err)
+	written, err := w.Write(append(payload, '\n'))
+	if err == nil && written != len(payload)+1 {
+		err = io.ErrShortWrite
 	}
-	return nil
+	if err != nil {
+		return written, fmt.Errorf("write p2p message: %w", err)
+	}
+	return written, nil
 }
 
 func Decode(r io.Reader) (MessageEnvelope, int, error) {

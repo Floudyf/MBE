@@ -52,7 +52,7 @@ func TestResourceSamplerAggregatesNodeProcessesAndWritesBufferedArtifacts(t *tes
 
 func TestResourceSamplerCanBeDisabledForObserverImpactDiagnostics(t *testing.T) {
 	t.Setenv("MBE_V5_RESOURCE_SAMPLER", "off")
-	if sampler := startResourceSampler([]v5NodeProcess{{NodeID: "n1", PID: 1}}, time.Millisecond); sampler != nil {
+	if sampler := startResourceSampler([]v5NodeProcess{{NodeID: "n1", PID: 1}}, time.Millisecond, ""); sampler != nil {
 		t.Fatal("expected disabled sampler to return nil")
 	}
 }

@@ -1,0 +1,33 @@
+{
+  "schema": "mbe_recon_fidelity_v1",
+  "paper": {
+    "doi": "10.1016/j.pmcj.2019.101109",
+    "author_pdf_sha256": "2218b6d8ae888fe50a8508e6e490e75f01492dd6f889966a977de01616abadb7"
+  },
+  "author": {
+    "commit": "3390611f2219d964c0adf538bb155ae46aef6a25",
+    "blob": "db8d3320b4dfa4142e98dbfb14680a212e20e204",
+    "license": "GPL-3.0"
+  },
+  "models": {
+    "recon_paper_model_v1": {
+      "type": "offline",
+      "selection_duplicate_rule": "nearest higher reputation then nearest lower",
+      "forgery_boundary": "3b >= 2m",
+      "rules": ["3.1", "3.2", "3.3", "4.1", "4.2", "4.3"],
+      "verification": "go_unit_and_seeded_replicates"
+    },
+    "recon_author_model_v1": {
+      "type": "offline",
+      "selection_duplicate_rule": "reject and resample",
+      "forgery_boundary": "3h < m",
+      "rules": ["RBRound", "WeightedRandom", "InitialRepu", "reconNode", "animate"],
+      "verification": "go_unit_and_upstream_headless_trace"
+    },
+    "recon_feedback_mbe_v1": {
+      "type": "local_multi_process",
+      "verification": "accepted_local_process_runtime_and_browser",
+      "protocol_boundary": "trusted relay observations and MBE authenticated handoff"
+    }
+  }
+}

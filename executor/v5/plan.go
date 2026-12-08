@@ -84,6 +84,8 @@ type Plan struct {
 	NodeConfigs             []NodePlan              `json:"node_configs"`
 	WorkloadPlan            WorkloadPlan            `json:"workload_plan"`
 	FaultPlan               map[string]any          `json:"fault_plan"`
+	Management              *ManagementPlan         `json:"v6_management,omitempty"`
+	ScenarioHeightClock     bool                    `json:"v6_height_clock,omitempty"`
 	NoFallback              bool                    `json:"no_fallback"`
 	ArtifactContractVersion int                     `json:"artifact_contract_version"`
 	ArtifactContract        []ArtifactContractEntry `json:"artifact_contract"`
@@ -103,6 +105,14 @@ func LoadPlan(path string) (Plan, error) {
 	}
 	if !p.NoFallback {
 		return p, fmt.Errorf("V5 plan must prohibit fallback")
+	}
+	if p.Management != nil {
+		if err := p.Management.Validate(p.NodeConfigs); err != nil {
+			return p, err
+		}
+	}
+	if _, err := NetworkDelayEvents(p.FaultPlan); err != nil {
+		return p, err
 	}
 	return p, nil
 }

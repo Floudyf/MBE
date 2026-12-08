@@ -57,7 +57,7 @@ export async function selectOnlyMethod(page: Page, methodId: string) {
 }
 
 export async function openRunWithMethods(page: Page, methodId: string) {
-  await page.goto("/");
+  await page.goto("/?workspace=legacy");
   await page.getByTestId("primary-navigation").getByRole("button", { name: "② 运行实验" }).click();
   await expect(page.getByTestId("v5-formal-run-page")).toBeVisible();
   await selectOnlyMethod(page, methodId);

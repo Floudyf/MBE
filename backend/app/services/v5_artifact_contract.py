@@ -6,6 +6,10 @@ import fnmatch
 from pathlib import Path
 from typing import Iterable
 
+from backend.app.services.v6_management_research import (
+    RESEARCH_CONFIG, RESEARCH_REQUESTS_CSV, RESEARCH_RISK_CSV, RESEARCH_RUNTIME_SUMMARY, RESEARCH_STREAMS, RESEARCH_SUMMARY,
+)
+
 
 def write_run_artifact_catalog(run_dir: Path, *, run_id: str) -> dict:
     catalog = build_run_artifact_catalog(run_dir, run_id=run_id)
@@ -105,6 +109,18 @@ def file_sha256(path: Path) -> str | None:
 
 def classify_artifact(name: str) -> tuple[str, str, str, str]:
     base = name.split("/")[-1]
+    if base == "v6_network_status.json":
+        return "runtime_observation", "business_p2p_application_envelopes", "mbe_v6_runtime", "mbe_v6_network_status_v1"
+    if name == "management/scene_probes.json" or base == "management_scene.json":
+        return "managed_scene_evidence", "business_scene_admission", "mbe_v6_managed_scene", "mbe_v6_scene_admission_v1"
+    if name in {*RESEARCH_STREAMS.values(), RESEARCH_CONFIG, RESEARCH_REQUESTS_CSV, RESEARCH_RISK_CSV, RESEARCH_RUNTIME_SUMMARY, RESEARCH_SUMMARY}:
+        return "management_research_evidence", "permissioned_management_observation", "mbe_v6_management", "mbe_v6_management_research_v1"
+    if name.startswith("management/"):
+        return "management_protocol_evidence", "permissioned_management_domain", "mbe_v6_management", "mbe_v6_management_evidence_v1"
+    if base in {"v6_scenario_clock.json", "v6_network_events.jsonl", "v6_committed_height"}:
+        return "scenario_event_evidence", "business_network_or_consensus_clock", "mbe_v6_runtime", "mbe_v6_scenario_evidence_v1"
+    if base == "v6_run_identity.json":
+        return "reproducibility_metadata", "experiment_build", "mbe_v6_runner", "mbe_v6_run_identity_v1"
     if name.startswith("children/"):
         return "child_experiment_record", "child_run_metadata", "v5_formal_scheduler", "mbe_v5_child_record_v1"
     if base in {"formal_matrix.csv", "fairness_matrix.csv", "fairness_validation.json", "run_group_summary.json", "run_group.json"}:

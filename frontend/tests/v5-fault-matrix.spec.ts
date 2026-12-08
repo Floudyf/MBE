@@ -2,7 +2,7 @@ import { expect, test } from "@playwright/test";
 import { selectOnlyMethod, selectOnlySuite } from "./v5-formal-test-helpers";
 
 test("fault matrix only exposes runtime-supported modes and blocks cross-shard packet loss", async ({ page }) => {
-  await page.goto("/");
+  await page.goto("/?workspace=legacy");
   await page.getByTestId("primary-navigation").getByRole("button", { name: "② 运行实验" }).click();
   await selectOnlyMethod(page, "hash_serial");
   await selectOnlySuite(page, "fault_recovery_experiment");

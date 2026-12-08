@@ -109,6 +109,22 @@ func main() {
 			ctx, cancel = context.WithTimeout(ctx, time.Duration(plan.DurationMS)*time.Millisecond)
 			defer cancel()
 		}
+		if genesisPath := os.Getenv("MBE_V6_MANAGEMENT_GENESIS"); genesisPath != "" {
+			var selected v5.NodePlan
+			for _, candidate := range plan.NodeConfigs {
+				if candidate.NodeID == selectedNodeID {
+					selected = candidate
+					break
+				}
+			}
+			if selected.NodeID == "" {
+				err = fmt.Errorf("managed scene node %q is absent from its plan", selectedNodeID)
+				break
+			}
+			if err = prepareManagementConsumer(ctx, genesisPath, selected); err != nil {
+				break
+			}
+		}
 		err = v5.RunNode(ctx, plan, selectedNodeID)
 		if err == nil {
 			fmt.Printf("mbe-node %s completed V5 real-cluster runtime\n", selectedNodeID)

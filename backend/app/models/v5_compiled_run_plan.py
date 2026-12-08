@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_serializer
 
 
 class V5CompiledNodeConfig(BaseModel):
@@ -36,6 +36,7 @@ class V5CompiledRunPlan(BaseModel):
     node_configs: list[V5CompiledNodeConfig]
     workload_plan: dict[str, Any]
     fault_plan: dict[str, Any]
+    v6_management: dict[str, Any] | None = None
     expected_artifacts: list[str]
     # ``expected_artifacts`` remains the exact producer-facing list for the Go
     # supervisor.  Formal eligibility is evaluated exclusively against this
@@ -44,3 +45,10 @@ class V5CompiledRunPlan(BaseModel):
     artifact_contract: list[dict[str, Any]] = Field(default_factory=list)
     resource_estimate: dict[str, Any]
     no_fallback: bool = True
+
+    @model_serializer(mode="wrap")
+    def _preserve_legacy_plan_shape(self, serialize: Any) -> dict[str, Any]:
+        data = serialize(self)
+        if self.v6_management is None:
+            data.pop("v6_management", None)
+        return data

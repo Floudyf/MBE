@@ -1,0 +1,198 @@
+.mbe-composer {
+  --composer-ink: #1a3048;
+  --composer-muted: #57718f;
+  --composer-line: #d5e0ec;
+  --composer-blue: #235d9d;
+  color: var(--composer-ink);
+  display: grid;
+  gap: 16px;
+  min-width: 0;
+}
+
+.mbe-composer-heading,
+.mbe-composer-footer {
+  align-items: center;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px 16px;
+  justify-content: space-between;
+}
+
+.mbe-composer-heading h2 { font-size: clamp(1.35rem, 2.2vw, 1.85rem); margin: 0; }
+.mbe-composer-heading p { color: var(--composer-muted); margin: 6px 0 0; }
+.mbe-composer-footer { border-top: 1px solid var(--composer-line); color: var(--composer-muted); padding-top: 12px; }
+.mbe-composer-footer > div { min-width: 100px; }
+.mbe-composer-footer > div:last-child { text-align: right; }
+
+.mbe-composer-steps {
+  background: #fff;
+  border: 1px solid var(--composer-line);
+  border-radius: 9px;
+  display: grid;
+  gap: 3px;
+  grid-template-columns: repeat(7, minmax(0, 1fr));
+  padding: 12px;
+}
+
+.mbe-composer-steps button {
+  align-items: center;
+  background: transparent;
+  border: 0;
+  border-radius: 6px;
+  box-shadow: none;
+  color: var(--composer-muted);
+  display: flex;
+  font-size: .83rem;
+  gap: 8px;
+  padding: 5px 6px;
+  text-align: left;
+}
+
+.mbe-composer-steps button > span {
+  align-items: center;
+  background: #f3f7fa;
+  border: 1px solid #c9d8e8;
+  border-radius: 50%;
+  display: inline-flex;
+  flex: 0 0 24px;
+  height: 24px;
+  justify-content: center;
+}
+
+.mbe-composer-steps .is-current { color: #1f5b9c; font-weight: 700; }
+.mbe-composer-steps button:hover { background: #eff5fc; box-shadow: none; }
+.mbe-composer-steps .is-current > span { background: #235d9d; border-color: #235d9d; color: #fff; }
+.mbe-composer-steps .is-previous > span { background: #e5f5ed; border-color: #b5e1d0; color: #236b52; }
+
+.mbe-composer-layout {
+  align-items: start;
+  display: grid;
+  gap: 16px;
+  grid-template-columns: minmax(0, 1fr) minmax(245px, 292px);
+}
+
+.mbe-composer-body,
+.mbe-composer-summary {
+  background: #fff;
+  border: 1px solid var(--composer-line);
+  border-radius: 9px;
+  min-width: 0;
+  padding: 18px;
+}
+
+.mbe-composer-body { display: grid; gap: 14px; }
+.mbe-composer-body > h3,
+.mbe-composer-summary > h3 { font-size: 1rem; margin: 0 0 6px; }
+.mbe-composer-body > .final-card {
+  border: 0;
+  box-shadow: none;
+  margin: 0;
+  padding: 0;
+}
+.mbe-composer-body > .final-card h3 { font-size: .91rem; }
+.mbe-composer-body > .final-card h4 { font-size: .88rem; }
+.mbe-composer-summary dl { display: grid; gap: 0; margin: 12px 0; }
+.mbe-composer-summary dl > div { border-bottom: 1px solid #e8eef5; display: flex; gap: 12px; justify-content: space-between; padding: 9px 0; }
+.mbe-composer-summary dt { color: var(--composer-muted); flex: 0 0 58px; font-size: .8rem; }
+.mbe-composer-summary dd { font-size: .82rem; font-weight: 650; margin: 0; overflow-wrap: anywhere; text-align: right; }
+.mbe-composer-summary-tools { display: flex; flex-wrap: wrap; gap: 7px; margin-top: 13px; }
+.mbe-composer-note { background: #eaf2fb; border-left: 3px solid #7aaee3; border-radius: 4px; color: #365575; font-size: .83rem; margin: 0; padding: 9px 11px; }
+.mbe-composer-status { display: grid; gap: 5px; }
+.mbe-composer-status:empty { display: none; }
+.mbe-composer-status p { margin: 0; }
+
+.mbe-composer-object-grid {
+  display: grid;
+  gap: 13px;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+
+.mbe-composer-object-grid button {
+  background: #fff;
+  border: 1px solid var(--composer-line);
+  border-radius: 8px;
+  color: var(--composer-ink);
+  display: grid;
+  gap: 8px;
+  min-height: 88px;
+  padding: 14px;
+  text-align: left;
+}
+
+.mbe-composer-object-grid button[aria-pressed="true"] { background: #f0f6fe; border-color: #3376bc; box-shadow: inset 0 0 0 1px #3376bc; }
+.mbe-composer-object-grid button:disabled { background: #f5f7fa; color: #53687e; cursor: default; }
+.mbe-composer-object-grid small { color: var(--composer-muted); }
+.mbe-composer-object-title { align-items: flex-start; display: flex; gap: 8px; justify-content: space-between; }
+.mbe-composer-badge { background: #e6eef7; border-radius: 4px; color: #405c75; font-size: .74rem; font-weight: 500; padding: 3px 6px; white-space: nowrap; }
+.mbe-composer-badge.is-runnable { background: #dff1e9; color: #225f4b; }
+.mbe-composer-manual-steps { display: grid; gap: 12px; }
+.mbe-composer-manual-steps tbody button { min-width: 4em; }
+.mbe-composer-toolbar { align-items: end; display: flex; flex-wrap: wrap; gap: 9px; }
+.mbe-composer-toolbar input { max-width: 310px; width: 100%; }
+.mbe-composer-toolbar label { display: grid; gap: 4px; }
+.mbe-composer-axis { border-bottom: 1px solid var(--composer-line); display: grid; gap: 6px; padding-bottom: 8px; }
+.mbe-composer-method-table td:first-child { width: 62px; }
+.mbe-composer-method-table td:nth-child(2) small { color: var(--composer-muted); display: block; }
+.mbe-composer-method-table table { min-width: 440px; }
+.mbe-composer-method-table tbody tr:has(input:checked) { background: #f0f6fe; }
+.mbe-composer-topology { display: grid; gap: 8px; }
+.mbe-composer-domain-grid { display: grid; gap: 8px; grid-template-columns: repeat(auto-fit, minmax(min(180px, 100%), 1fr)); }
+.mbe-composer-domain { background: #edf5fd; border: 1px solid #c9dced; border-radius: 8px; padding: 10px; }
+.mbe-composer-domain--management { background: #f4f0fd; border-color: #d8cbea; }
+.mbe-composer-domain h5 { margin: 0; }
+.mbe-composer-domain ul { display: flex; flex-wrap: wrap; gap: 5px; list-style: none; margin: 7px 0 0; padding: 0; }
+.mbe-composer-domain li { background: #fff; border-radius: 5px; color: #27486b; font-size: .79rem; padding: 4px 6px; }
+.mbe-composer-domain--management li[data-member="true"] { background: #e6dcf8; color: #472c75; }
+.mbe-composer-matrix table { font-size: .83rem; min-width: 680px; }
+.mbe-composer-matrix th { white-space: nowrap; }
+.mbe-composer-matrix td { vertical-align: top; }
+.mbe-composer-matrix td small { color: var(--composer-muted); display: block; }
+.mbe-composer-matrix .file-error { margin: 0; }
+.mbe-composer-templates { position: relative; }
+.mbe-composer-template-panel {
+  background: white;
+  border: 1px solid var(--composer-line);
+  border-radius: 10px;
+  display: grid;
+  gap: 8px;
+  margin-top: 8px;
+  padding: 12px;
+}
+.mbe-composer-heading .mbe-composer-template-panel {
+  min-width: min(370px, calc(100vw - 50px));
+  position: absolute;
+  right: 0;
+  z-index: 2;
+}
+.mbe-composer-template-panel label { display: grid; gap: 4px; }
+.mbe-composer-template-panel ul { display: grid; gap: 8px; list-style: none; padding: 0; }
+.mbe-composer-template-panel li { align-items: center; display: flex; gap: 8px; justify-content: space-between; }
+.mbe-composer-timeline { background: #f6f9fe; border: 1px solid #cfdbe9; border-radius: 10px; display: grid; gap: 8px; padding: 14px; }
+.mbe-composer-timeline-axis { color: #566981; display: flex; justify-content: space-between; }
+.mbe-composer-timeline-row { display: grid; gap: 4px; margin: 8px 0; }
+.mbe-composer-timeline-row small { color: #566981; }
+.mbe-composer-timeline-track { background: #e5ecf7; height: 10px; position: relative; }
+.mbe-composer-timeline-track span { background: #7953b6; border-radius: 4px; height: 100%; min-width: 4px; position: absolute; transform: translateX(-2px); }
+.mbe-composer-timeline-track span[data-interval="true"] { background: #b66627; transform: none; }
+.mbe-composer-timeline ul { display: flex; flex-wrap: wrap; gap: 6px; list-style: none; margin: 6px 0 0; padding: 0; }
+.mbe-composer-timeline li { background: #ebe6f7; border-radius: 6px; color: #4e327e; padding: 4px 8px; }
+.mbe-composer-domain { background: #f4f8fb; border: 1px solid var(--composer-line); border-radius: 7px; display: grid; gap: 9px; padding: 10px; }
+.mbe-composer-domain-members { display: flex; flex-wrap: wrap; gap: 6px; }
+.mbe-composer-domain-members span { background: #e7f0f8; border: 1px solid #c6d9e8; border-radius: 5px; display: grid; gap: 3px; padding: 6px 8px; }
+.mbe-composer-domain-members small { color: var(--composer-muted); }
+.mbe-composer-evidence-numbers { display: grid; gap: 9px; grid-template-columns: repeat(3, minmax(0, 1fr)); margin: 0 0 12px; }
+.mbe-composer-evidence-numbers div { border: 1px solid var(--composer-line); border-radius: 7px; min-width: 0; padding: 10px; }
+.mbe-composer-evidence-numbers dt { color: var(--composer-muted); font-size: .8rem; }
+.mbe-composer-evidence-numbers dd { font-size: 1.3rem; font-weight: 700; margin: 8px 0 0; }
+
+@media (max-width: 1120px) {
+  .mbe-composer-layout { grid-template-columns: minmax(0, 1fr) minmax(195px, 240px); }
+}
+@media (max-width: 900px) {
+  .mbe-composer-layout { grid-template-columns: minmax(0, 1fr); }
+  .mbe-composer-steps { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+}
+@media (max-width: 580px) {
+  .mbe-composer-object-grid { grid-template-columns: minmax(0, 1fr); }
+  .mbe-composer-steps { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}

@@ -79,8 +79,7 @@ def fast_preview(*, csv_path: Path, manifest: dict[str, Any], cache_root: Path,
     if len(selected)!=count:
         raise w.WorkloadDataError(f'MV V4 quick preview stopped early: {len(selected)} != {count}')
     if derived:
-        identity = f"{dataset_id}|{manifest['source_sha256']}|{digest.hexdigest()}|{axis}|{target_alpha}|{seed}|{w.GENERATOR_VERSION}"
-        selected = w._zipf_records(selected, float(target_alpha), str(axis), identity)
+        selected = w._zipf_records(selected, float(target_alpha), str(axis), w._zipf_seed(spec, digest.hexdigest()))
     preview = w._selected_window_preview(spec,selected,start=start,count=count,
         selected_start_ms=selected[0]['timestamp_ms'],
         selected_end_ms=selected[-1]['timestamp_ms'],

@@ -210,6 +210,15 @@ func runV5(planPath, dataDir string) error {
 	if dataDir == "" {
 		dataDir = filepath.Dir(planPath)
 	}
+	if plan.Management != nil {
+		if _, err := os.Lstat(filepath.Join(dataDir, "management")); !os.IsNotExist(err) {
+			return fmt.Errorf("management evidence directory already exists or cannot be inspected")
+		}
+	}
+	networkEvents, err := v5.NetworkDelayEvents(plan.FaultPlan)
+	if err != nil {
+		return err
+	}
 	if err := os.MkdirAll(dataDir, 0o755); err != nil {
 		return err
 	}
@@ -262,6 +271,12 @@ func runV5(planPath, dataDir string) error {
 	if err := buildBinary(clientBinary, "./cmd/mbe-client"); err != nil {
 		return err
 	}
+	managementBinary := filepath.Join(binDir, "mbe-management.exe")
+	if plan.Management != nil {
+		if err := buildBinary(managementBinary, "./cmd/mbe-management"); err != nil {
+			return err
+		}
+	}
 	// MBE_MT_LIFE_V1: keep a supervisor-owned lease alive across client submit,
 	// Drain, and node artifact shutdown; orphaned nodes expire if we disappear.
 	lease, err := mtLifeStartLease(filepath.Join(dataDir, "mt_supervisor_lease_v1"))
@@ -269,8 +284,17 @@ func runV5(planPath, dataDir string) error {
 		return err
 	}
 	defer lease.Close()
+	var management *managementRun
+	if plan.Management != nil {
+		management, err = startManagementRun(*plan.Management, plan.NodeConfigs, plan.WorkloadPlan.Seed, filepath.Join(dataDir, "management"), managementBinary, "management-"+plan.PlanID, lease.Path())
+		if err != nil {
+			return err
+		}
+		defer management.close()
+	}
 	processes := []v5NodeProcess{}
 	commands := []*exec.Cmd{}
+	liveObservation := management != nil || len(networkEvents) != 0 || os.Getenv("MBE_V6_LIVE_OBSERVATION") == "1"
 	for _, nodePlan := range plan.NodeConfigs {
 		configPath := filepath.Join(dataDir, "node_config_"+nodePlan.NodeID+".json")
 		if err := v5.SaveJSON(configPath, map[string]any{"plan": nodeRuntimePlan, "node_id": nodePlan.NodeID}); err != nil {
@@ -290,7 +314,14 @@ func runV5(planPath, dataDir string) error {
 			return fmt.Errorf("pbft private key missing for node %s", nodePlan.NodeID)
 		}
 		cmd := exec.Command(nodeBinary, "--run-mode", "v5-server", "--v5-node-config", configPath)
-		cmd.Env = mtLifeNodeEnvironment(nodePBFTEnvironment(privateKey), lease.Path())
+		cmd.Env = withoutEnvironment(mtLifeNodeEnvironment(nodePBFTEnvironment(privateKey), lease.Path()), "MBE_V6_MANAGEMENT_GENESIS")
+		cmd.Env = withoutEnvironment(cmd.Env, "MBE_V6_LIVE_OBSERVATION")
+		if liveObservation {
+			cmd.Env = append(cmd.Env, "MBE_V6_LIVE_OBSERVATION=1")
+		}
+		if management != nil {
+			cmd.Env = append(cmd.Env, "MBE_V6_MANAGEMENT_GENESIS="+filepath.Join(management.directory, "genesis.json"))
+		}
 		cmd.Stdout = logFile
 		cmd.Stderr = logFile
 		if err := cmd.Start(); err != nil {
@@ -307,10 +338,13 @@ func runV5(planPath, dataDir string) error {
 		reap(commands)
 		return err
 	}
-	// Observer-only resource sampling starts after node readiness and remains
-	// outside node/runtime/algorithm code. Failures are recorded but never gate
-	// the experiment. Samples stay in supervisor memory until the window ends.
-	resourceSampler := startResourceSampler(processes, 500*time.Millisecond)
+	// Resource observation remains outside node/algorithm code. Only V6
+	// runs publish a bounded snapshot while the final series stays buffered.
+	liveResourceDir := ""
+	if liveObservation {
+		liveResourceDir = dataDir
+	}
+	resourceSampler := startResourceSampler(processes, 500*time.Millisecond, liveResourceDir)
 	defer resourceSampler.StopAndWrite(dataDir)
 	clientOut := filepath.Join(dataDir, "client", "client_submission.marker")
 	if err := os.MkdirAll(filepath.Dir(clientOut), 0o755); err != nil {
@@ -320,7 +354,15 @@ func runV5(planPath, dataDir string) error {
 	client := exec.Command(clientBinary, "--mode", "submit", "--plan", planPath, "--out", clientOut)
 	client.Stdout = os.Stdout
 	client.Stderr = os.Stderr
-	if err := client.Run(); err != nil {
+	scenarioStarted := time.Now()
+	if len(networkEvents) != 0 {
+		clock := v5.ScenarioClock{StartedAtMS: scenarioStarted.UnixMilli()}
+		if err := v5.SaveJSON(filepath.Join(dataDir, v5.ScenarioClockFile), clock); err != nil {
+			reap(commands)
+			return err
+		}
+	}
+	if err := submitWithManagement(client, management, scenarioStarted); err != nil {
 		reap(commands)
 		return fmt.Errorf("real client submit: %w", err)
 	}
@@ -331,6 +373,18 @@ func runV5(planPath, dataDir string) error {
 		// The error remains authoritative; never relabel failed Drain as success.
 		mtDrainSaveAfterFailure(plan, dataDir, commands, err)
 		return err
+	}
+	var managementErr error
+	if management != nil {
+		managementErr = <-management.done
+		if managementErr == nil {
+			managementErr = management.waitForBusinessConsumer(plan.NodeConfigs[0].NodeID)
+		}
+	}
+	var networkErr error
+	var networkRecords []v5.NetworkDelayRecord
+	if len(networkEvents) != 0 {
+		networkRecords, networkErr = observeNetworkScenario(plan, networkEvents, scenarioStarted)
 	}
 	// Stop before shutdown so RSS/CPU describe workload+drain, not teardown.
 	resourceSampler.StopAndWrite(dataDir)
@@ -378,8 +432,40 @@ func runV5(planPath, dataDir string) error {
 	if replay := readOptionalJSON(filepath.Join(dataDir, "workload_replay_summary.json")); replay != nil {
 		summary["workload_replay_summary"] = replay
 	}
+	if management != nil {
+		managementSummary := map[string]any{
+			"correctness_passed": managementErr == nil,
+			"candidate_count":    plan.Management.CandidateCount,
+			"committee_size":     plan.Management.CommitteeSize,
+			"replace_count":      plan.Management.ReplaceCount,
+			"planned_operations": plan.Management.Operations,
+			"planned_rotations":  len(plan.Management.Events),
+			"consumer":           readOptionalJSON(filepath.Join(dataDir, "management", "consumer.json")),
+			"business_consumer":  readOptionalJSON(filepath.Join(dataDir, "management", "business_consumer.json")),
+			"scene_probes":       management.sceneSummary,
+			"failure":            errorString(managementErr),
+		}
+		if management.researchSummary != nil {
+			managementSummary["research"] = management.researchSummary
+		}
+		summary["management"] = managementSummary
+	}
+	if len(networkEvents) != 0 {
+		summary["network_environment"] = map[string]any{
+			"correctness_passed": networkErr == nil,
+			"observed_records":   networkRecords,
+			"planned_events":     len(networkEvents),
+			"failure":            errorString(networkErr),
+		}
+	}
 	if err := v5.SaveJSON(filepath.Join(dataDir, "real_cluster_summary.json"), summary); err != nil {
 		return err
+	}
+	if managementErr != nil {
+		return managementErr
+	}
+	if networkErr != nil {
+		return networkErr
 	}
 	return v5.SaveJSON(filepath.Join(dataDir, "artifact_catalog.json"), map[string]any{"source": "real_v5_runtime", "artifacts": "see process manifest and node directories"})
 }
@@ -687,6 +773,15 @@ type drainTimeoutBudget struct {
 
 func runtimePlanForNodes(plan v5.Plan) v5.Plan {
 	runtimePlan := plan
+	if plan.Management != nil {
+		for _, event := range plan.Management.Events {
+			if event.Trigger.Kind == "business_height" {
+				runtimePlan.ScenarioHeightClock = true
+				break
+			}
+		}
+	}
+	runtimePlan.Management = nil
 	// MBE_MT_LIFE_V1: the supervisor owns the entire Drain lifetime and stop.
 	// Zero disables the node-started deadline only in supervisor-launched nodes.
 	// An independent heartbeat lease still bounds orphan-node lifetime.

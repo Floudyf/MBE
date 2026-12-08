@@ -8,7 +8,7 @@ def test_long_sweep_source_contract() -> None:
     api = (root / "backend/app/api/v5_formal_experiments.py").read_text(encoding="utf-8")
     dto = (root / "backend/app/services/v5_formal_dto.py").read_text(encoding="utf-8")
     frontend_api = (root / "frontend/src/api.ts").read_text(encoding="utf-8")
-    page = (root / "frontend/src/pages/V5FormalRunPage.tsx").read_text(encoding="utf-8")
+    monitor = (root / "frontend/src/components/v5/FormalRunMonitor.tsx").read_text(encoding="utf-8")
 
     assert '"child_wall_timeout_seconds": 7200' in scheduler
     assert '"fixed_workload_completion_required_for_formal_tps": True' in scheduler
@@ -21,6 +21,6 @@ def test_long_sweep_source_contract() -> None:
     assert 'reconcile_stale_group' in api
     assert '"not_started_child_runs"' in dto
     assert 'resumeV5FormalRunGroup' in frontend_api
-    assert '继续未完成实验' in page
-    assert '超时保留诊断但不进入正式 TPS' in page
-    assert '"cancelled", "interrupted"' in page
+    assert '继续未完成实验' in monitor
+    assert '超时保留诊断但不进入正式 TPS' in monitor
+    assert '"cancelled", "interrupted"' in monitor

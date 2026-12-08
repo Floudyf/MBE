@@ -1,7 +1,9 @@
 from pathlib import Path
 
+from backend.app.models.v5_experiment_spec import V5ExperimentSpec
+from backend.app.services.v5_experiment_compiler import compile_plan
 from backend.app.services.v5_formal_plan_validator import ALL_BUILTIN_METHODS
-from backend.app.services.v5_plugin_manifest_store import STORE
+from backend.app.services.v5_plugin_manifest_store import CATEGORIES, STORE
 
 
 def test_optme_v22_formal_cards_share_one_ordering_contract_and_only_state_substrate_differs() -> None:
@@ -53,11 +55,25 @@ def test_optme_v22_manifests_do_not_claim_exact_version_transport_for_optme() ->
     assert STORE.get("optme_partition_state_store").truth_boundary == "optme_stateless_partition_owned_storage_v22"
 
 
-def test_optme_v22_compiler_maps_paper_cards_to_optme_global_without_changing_pbft_plugin() -> None:
-    root = Path(__file__).resolve().parents[2]
-    compiler = (root / "backend" / "app" / "services" / "v5_experiment_compiler.py").read_text(encoding="utf-8")
-    assert "MBE_OPTME_V22_GLOBAL_ORDER_DOMAIN" in compiler
-    assert 'shard_id = "optme-global"' in compiler
-    assert 'consensus_domain_id = "optme-global"' in compiler
-    formal = ALL_BUILTIN_METHODS["stateless_optme"].plugin_overrides
-    assert formal["consensus"] == "pbft_style_consensus"
+def test_optme_v22_compiler_maps_paper_cards_to_optme_global_without_changing_pbft_plugin(tmp_path) -> None:
+    defaults = {category: next(item.plugin_id for item in STORE.list() if item.category == category)
+                for category in CATEGORIES}
+    for method_id in ("stateful_optme", "stateless_optme"):
+        method = ALL_BUILTIN_METHODS[method_id]
+        spec = V5ExperimentSpec(
+            execution_backend="real_cluster", tx_count=20,
+            topology={"nodes": 8, "shards": 2, "validators_per_shard": 4},
+            plugin_selections=[
+                {"category": category, "plugin_id": plugin_id, "config": method.plugin_config_overrides.get(category, {})}
+                for category, plugin_id in (defaults | method.plugin_overrides).items()
+            ],
+        )
+        folder = tmp_path / method_id
+        folder.mkdir()
+        plan = compile_plan(spec, folder)
+        assert {node.shard_id for node in plan.node_configs} == {"optme-global"}
+        assert {node.consensus_domain_id for node in plan.node_configs} == {"optme-global"}
+        assert {node.execution_shard_id for node in plan.node_configs} == {"s0", "s1"}
+        assert [node.node_id for node in plan.node_configs if node.leader] == ["n0"]
+        assert all(node.validators == [f"n{index}" for index in range(8)] for node in plan.node_configs)
+        assert all(node.plugin_profile["consensus"]["plugin_id"] == "pbft_style_consensus" for node in plan.node_configs)

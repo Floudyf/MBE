@@ -2,9 +2,10 @@ from __future__ import annotations
 
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, Field, SerializerFunctionWrapHandler, model_serializer, model_validator
 
 from backend.app.models.v5_plugin import V5Backend
+from backend.app.models.v6_scenario import V6ManagementPlan
 
 
 class V5PluginSelection(BaseModel):
@@ -90,6 +91,14 @@ class V5ExperimentSpec(BaseModel):
     formal_plan_config_id: str | None = None
     method_config_id: str | None = None
     source_composer_draft: dict[str, Any] = Field(default_factory=dict)
+    v6_management: V6ManagementPlan | None = None
+
+    @model_serializer(mode="wrap")
+    def _legacy_compatible_dump(self, serialize: SerializerFunctionWrapHandler):
+        out = serialize(self)
+        if self.v6_management is None:
+            out.pop("v6_management", None)
+        return out
 
     @model_validator(mode="after")
     def _normalize_workload_source(self) -> "V5ExperimentSpec":

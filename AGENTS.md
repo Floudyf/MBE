@@ -1,10 +1,15 @@
 # AGENTS.md
 
+## Active V6 Development
+
+V6 is authorized as the unified MBE research platform stage. Use docs/MBE_V6_Codex_开发规格.md and docs/mbe_v6_architecture.md for this stage. The V5 limits on outward stage names apply to the historical V5 line. Keep existing research semantics, contracts, data and evidence. Run independent software tests in parallel where appropriate and keep real performance runs serial with cooldown. Check the actual repository path and Git state before edits. Protect local changes using an isolated checkout where needed.
+
+
 ## Project
 
 This repository implements MBE, a metaverse blockchain experiment platform. The current stable product baseline is the V5 Formal Experiment Workflow: V5 Method Design, runnable saved Method Profiles, Formal RunGroups, local independent-process `real_cluster` execution, results, artifacts, and explicit truth boundaries. V3-final and V4 realism paths remain preserved historical compatibility and regression baselines.
 
-The V5 Workload Data Plane is implemented on the current V5 line. The next active implementation direction, only when explicitly requested by the user, is V5 execution-method closure work: generic block execution, Serial equivalence, Block-STM reproduction, MetaTrack mechanism closure, and fair four-method comparisons. V3 and V4 remain historical compatibility and regression baselines with their original truth boundaries.
+The V5 Workload Data Plane and execution-method closure are compatibility baselines for V6. V3 and V4 remain historical compatibility and regression baselines with their original truth boundaries.
 
 ## Current Baseline And Next Direction
 
@@ -14,7 +19,7 @@ Stable baseline:
 V5 Formal Experiment Workflow = synthetic formal workflow / local real_cluster / results and reproducibility baseline
 ```
 
-The latest explicitly authorized implementation direction is:
+The historical V5 implementation direction was:
 
 ```text
 V5 Execution Methods Closure

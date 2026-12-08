@@ -1,5 +1,11 @@
 import { defineConfig, devices } from "@playwright/test";
 
+const backendPort = process.env.MBE_E2E_BACKEND_PORT ?? "8000";
+const frontendPort = process.env.MBE_E2E_FRONTEND_PORT ?? "5173";
+const backendURL = "http://127.0.0.1:" + backendPort;
+const frontendURL = "http://127.0.0.1:" + frontendPort;
+const existingFrontendURL = process.env.MBE_E2E_BASE_URL;
+
 export default defineConfig({
   testDir: "./tests",
   outputDir: "./test-results",
@@ -12,27 +18,28 @@ export default defineConfig({
   workers: 1,
   retries: 1,
   reporter: [["list"], ["html", { outputFolder: "playwright-report", open: "never" }]],
-  webServer: [
+  webServer: existingFrontendURL ? undefined : [
     {
-      command: "python -m uvicorn backend.app.main:app --host 127.0.0.1 --port 8000",
+      command: "python -m uvicorn backend.app.main:app --host 127.0.0.1 --port " + backendPort,
       cwd: "..",
-      url: "http://127.0.0.1:8000/health",
+      url: backendURL + "/health",
       timeout: 120_000,
-      reuseExistingServer: !process.env.CI,
+      reuseExistingServer: !process.env.CI && !process.env.MBE_E2E_BACKEND_PORT,
       stdout: "pipe",
       stderr: "pipe",
     },
     {
-      command: "npm run dev -- --host 127.0.0.1 --port 5173",
-      url: "http://127.0.0.1:5173",
+      command: "npm run dev -- --host 127.0.0.1 --strictPort --port " + frontendPort,
+      env: { MBE_E2E_BACKEND_PORT: backendPort },
+      url: frontendURL,
       timeout: 120_000,
-      reuseExistingServer: !process.env.CI,
+      reuseExistingServer: !process.env.CI && !process.env.MBE_E2E_FRONTEND_PORT,
       stdout: "pipe",
       stderr: "pipe",
     },
   ],
   use: {
-    baseURL: "http://127.0.0.1:5173",
+    baseURL: existingFrontendURL ?? frontendURL,
     trace: "retain-on-failure",
     screenshot: "only-on-failure",
     video: "retain-on-failure",

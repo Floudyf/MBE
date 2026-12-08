@@ -32,6 +32,8 @@ SUPPORTED_COUNTS = frozenset({100, 1_000, 10_000, 50_000, 100_000, 250_000, 1_00
 SUPPORTED_ALPHAS = frozenset({0.0, 0.2, 0.4, 0.6, 0.8, 1.0, 1.2, 1.4})
 GENERATOR_VERSION = "v5_workload_data_plane_v4_universal_access_list"
 SELECTOR_VERSION = "universal_selector_v1"
+BASE_WINDOW_POLICY_FIELD = "base_window_policy"
+V6_ZIPF_MATCHED_WINDOW_POLICY = "mbe_v6_zipf_matched_window_v1"
 MAX_JSONL_RECORD_BYTES = 1024 * 1024
 MANIFEST_ROOT = ROOT / "data" / "workloads" / "manifests"
 
@@ -239,6 +241,15 @@ def _variant_definition(manifest: dict[str, Any], variant_mode: str) -> dict[str
     raise WorkloadDataError("variant_mode is not supported by dataset")
 
 
+def _validate_base_window_policy(parameters: dict[str, Any], variant_mode: str, selection_mode: str) -> None:
+    if BASE_WINDOW_POLICY_FIELD not in parameters:
+        return
+    if parameters[BASE_WINDOW_POLICY_FIELD] != V6_ZIPF_MATCHED_WINDOW_POLICY:
+        raise WorkloadDataError("unsupported base window policy")
+    if not _is_derived_variant(variant_mode) or selection_mode != "contiguous_window":
+        raise WorkloadDataError("matched base windows require contiguous Zipf-derived replay")
+
+
 def _normalize_variant_parameters(request: WorkloadPreviewRequest, definition: dict[str, Any]) -> dict[str, str | int | float | bool]:
     values: dict[str, str | int | float | bool] = dict(request.variant_parameters)
     if request.skew_axis is not None:
@@ -247,6 +258,10 @@ def _normalize_variant_parameters(request: WorkloadPreviewRequest, definition: d
         values.setdefault("target_alpha", request.target_alpha)
     fields = list(definition.get("parameters") or [])
     allowed_names = {str(field.get("name") or "") for field in fields if field.get("name")}
+    _validate_base_window_policy(
+        values, str(definition["variant_mode"]), str(definition.get("selection_mode") or request.selection_mode)
+    )
+    allowed_names.add(BASE_WINDOW_POLICY_FIELD)
     unknown = sorted(set(values) - allowed_names)
     if unknown:
         raise WorkloadDataError("unknown variant parameter(s): " + ", ".join(unknown))
@@ -347,6 +362,8 @@ def resolve_dataset_source(manifest: dict[str, Any], request: WorkloadPreviewReq
         path = raw_source_path(manifest)
         selected_manifest = dict(manifest)
         return path, selected_manifest, definition, {"variant_parameters": parameters}
+    if BASE_WINDOW_POLICY_FIELD in parameters:
+        raise WorkloadDataError("matched base windows require one canonical source file")
     if _source_layout(manifest) != "variant_file_family":
         raise WorkloadDataError("unsupported dataset source_layout")
     root = _safe_repo_path(str(manifest.get("local_raw_relative_path") or ""))
@@ -1010,6 +1027,11 @@ def _selection_start(spec: dict[str, Any], total: int, count: int) -> int:
         return 0
     span = total - count + 1
     normalized = {key: spec[key] for key in ("dataset_id", "source_sha256", "canonical_sha256", "requested_tx_count", "selection_mode", "selector_version", "generator_version", "variant_mode", "variant_parameters")}
+    if normalized["variant_parameters"].get(BASE_WINDOW_POLICY_FIELD) == V6_ZIPF_MATCHED_WINDOW_POLICY:
+        # The treatment parameter still contributes to the materialization identity.
+        normalized["variant_parameters"] = {
+            key: value for key, value in normalized["variant_parameters"].items() if key != "target_alpha"
+        }
     base = int.from_bytes(hashlib.sha256(json.dumps(normalized, sort_keys=True, separators=(",", ":")).encode()).digest()[:8], "big") % span
     return (base + int(spec.get("seed") or 0)) % span
 
@@ -1139,6 +1161,12 @@ def _is_derived_variant(variant_mode: str) -> bool:
     return variant_mode in {"contract_zipf", "key_zipf"}
 
 
+def _zipf_seed(spec: dict[str, Any], base_window_sha256: str) -> str:
+    policy = spec["variant_parameters"].get(BASE_WINDOW_POLICY_FIELD)
+    treatment = policy if policy == V6_ZIPF_MATCHED_WINDOW_POLICY else spec["target_alpha"]
+    return f"{spec['dataset_id']}|{spec['source_sha256']}|{base_window_sha256}|{spec['skew_axis']}|{treatment}|{spec['seed']}|{GENERATOR_VERSION}"
+
+
 def _selection_spec(*, dataset_id: str, source_sha256: str, canonical_sha256: str, requested_tx_count: int, seed: int, total: int, variant_mode: str = "original_window", target_alpha: float | None = None, skew_axis: str | None = None, selection_mode: str = "contiguous_window", supported_counts: set[int] | frozenset[int] | None = None, variant_parameters: dict[str, Any] | None = None) -> tuple[dict[str, Any], int, str, str | None]:
     count = total if requested_tx_count == total else requested_tx_count
     allowed_counts = set(supported_counts or _supported_counts())
@@ -1156,6 +1184,7 @@ def _selection_spec(*, dataset_id: str, source_sha256: str, canonical_sha256: st
     elif variant_mode == "original_window" and target_alpha is not None:
         raise WorkloadDataError("original_window does not allow target_alpha")
     effective_parameters = dict(variant_parameters or {})
+    _validate_base_window_policy(effective_parameters, variant_mode, selection_mode)
     if target_alpha is not None:
         effective_parameters.setdefault("target_alpha", target_alpha)
     if skew_axis is not None:
@@ -1210,7 +1239,7 @@ def _selection_preview(canonical_path: Path, *, dataset_id: str, source_sha256: 
     for record in _window(canonical_path, start, count):
         base_hash_builder.update(_canonical_bytes(record)); selected_start_ms = record["timestamp_ms"] if selected_start_ms is None else selected_start_ms; selected_end_ms = record["timestamp_ms"]; base_records.append(record)
     base_hash = base_hash_builder.hexdigest()
-    selected = _zipf_records(base_records, float(target_alpha), str(skew_axis), f"{dataset_id}|{source_sha256}|{base_hash}|{skew_axis}|{target_alpha}|{seed}|{GENERATOR_VERSION}") if _is_derived_variant(variant_mode) else base_records
+    selected = _zipf_records(base_records, float(target_alpha), str(skew_axis), _zipf_seed(spec, base_hash)) if _is_derived_variant(variant_mode) else base_records
     return _selected_window_preview(spec, selected, start=start, count=count, selected_start_ms=selected_start_ms, selected_end_ms=selected_end_ms, base_window_sha256=base_hash, shards=shards)
 
 def _validated_prefix_streaming_preview(
@@ -1540,7 +1569,7 @@ def _selection_preview_from_source(csv_path: Path, manifest: dict[str, Any], *, 
         if index < start: continue
         base_hash_builder.update(_canonical_bytes(record)); selected_start_ms = record["timestamp_ms"] if selected_start_ms is None else selected_start_ms; selected_end_ms = record["timestamp_ms"]; base_records.append(record)
     base_hash = base_hash_builder.hexdigest()
-    selected = _zipf_records(base_records, float(target_alpha), str(skew_axis), f"{manifest['dataset_id']}|{identity_hash}|{base_hash}|{skew_axis}|{target_alpha}|{seed}|{GENERATOR_VERSION}") if _is_derived_variant(variant_mode) else base_records
+    selected = _zipf_records(base_records, float(target_alpha), str(skew_axis), _zipf_seed(spec, base_hash)) if _is_derived_variant(variant_mode) else base_records
     return _selected_window_preview(spec, selected, start=start, count=count, selected_start_ms=selected_start_ms, selected_end_ms=selected_end_ms, base_window_sha256=base_hash, shards=shards)
 
 def _selected_window_preview(spec: dict[str, Any], selected: list[dict[str, Any]], *, start: int, count: int, selected_start_ms: int | None, selected_end_ms: int | None, base_window_sha256: str, shards: int) -> dict[str, Any]:
@@ -1696,7 +1725,7 @@ def materialize(canonical_path: Path, cache_root: Path, *, dataset_id: str, sour
         if base_records is None:
             selected = _window(canonical_path, start, count)
         else:
-            selected = _zipf_records(base_records, float(target_alpha), str(skew_axis), f"{dataset_id}|{source_sha256}|{base_hash}|{skew_axis}|{target_alpha}|{seed}|{GENERATOR_VERSION}")
+            selected = _zipf_records(base_records, float(target_alpha), str(skew_axis), _zipf_seed(spec, base_hash))
         selected_preview = _selection_preview(
             canonical_path,
             dataset_id=dataset_id,

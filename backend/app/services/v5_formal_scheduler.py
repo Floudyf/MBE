@@ -11,7 +11,7 @@ from pathlib import Path
 from uuid import uuid4
 
 from backend.app.core.paths import ROOT
-from backend.app.models.v5_experiment_spec import V5PluginSelection, V5Topology
+from backend.app.models.v5_experiment_spec import V5ExperimentSpec, V5PluginSelection, V5Topology
 from backend.app.models.v5_formal_experiment import V5FormalExperimentPlan
 from backend.app.services import v5_formal_artifact_storage, v5_real_cluster_runner
 from backend.app.services.v5_formal_run_store import children, group_dir, read_group, write_attempt, write_child, write_group
@@ -19,10 +19,12 @@ from backend.app.services.v5_fairness_validator import validate as validate_fair
 from backend.app.services.v5_metric_extractor import extract as extract_metrics
 from backend.app.services.v5_optme_txallo_method_specific_v18 import enrich_metrics as enrich_optme_txallo_v18
 from backend.app.services.v5_serial_order_oracle import evaluate as evaluate_serial_order_oracle
-from backend.app.services.v5_compatibility_engine import V5CompatibilityError, _cross_shard_fault_unsupported
+from backend.app.services.v5_compatibility_engine import V5CompatibilityError, _cross_shard_fault_unsupported, validate as validate_spec
 from backend.app.services.v5_plugin_manifest_store import STORE
 from backend.app.services.v5_paper_exporter import export as export_paper
 from backend.app.services.v5_reproducibility_bundle import build as build_bundle
+from backend.app.services.v6_digest import digest as v6_digest
+from backend.app.services.v6_cluster_coordination import ClusterWaitCancelled, try_file_lock
 from backend.app.services.v5_workload_data_plane import load_manifest, supported_workload_counts
 
 SUPPORTED_SYNTHETIC_WORKLOAD_POINT_FIELDS = {"tx_count", "cross_shard_ratio", "timeout_every"}
@@ -419,6 +421,8 @@ def expand(plan: V5FormalExperimentPlan, backend: str) -> list[dict]:
     methods = plan.methods or []
     rows = []
     base_workload_identity = _workload_identity(plan)
+    supported_counts = _dataset_supported_counts(plan.base_spec.workload_source)
+    base_workload = next((selection.config for selection in plan.base_spec.plugin_selections if selection.category == "workload"), {})
     for suite in plan.suites:
         variants = _variants(plan, suite)
         # Every selected method participates in every suite.  A suite validator owns
@@ -438,11 +442,10 @@ def expand(plan: V5FormalExperimentPlan, backend: str) -> list[dict]:
                     estimated_block_count = (int(estimated_transactions) + block_settings["block_size"] - 1) // block_settings["block_size"]
                     fairness_snapshot = {"workload": variant["workload_point"], "workload_identity": workload_identity, "topology": variant["topology_point"], "fault": variant["fault_point"], "block_production": block_settings}
                     source_type = plan.base_spec.workload_source.source_type if plan.base_spec.workload_source else "synthetic"
-                    blockers = _workload_blockers(variant["workload_point"], variant["topology_point"], source_type, _dataset_supported_counts(plan.base_spec.workload_source))
+                    blockers = _workload_blockers(variant["workload_point"], variant["topology_point"], source_type, supported_counts)
                     worker_count = variant["topology_point"].get("worker_count")
                     if worker_count is not None and (isinstance(worker_count, bool) or not isinstance(worker_count, int) or not 1 <= worker_count <= 32):
                         blockers.append("topology worker_count must be an integer between 1 and 32")
-                    base_workload = next((selection.config for selection in plan.base_spec.plugin_selections if selection.category == "workload"), {})
                     effective_workload = {**base_workload, **variant["workload_point"]} if source_type != "dataset" else {}
                     blockers.extend(_fault_blockers(variant["fault_point"], effective_workload, backend))
                     rows.append({
@@ -765,27 +768,72 @@ def start(group_id: str) -> None:
             "Formal real-cluster RunGroups cannot start while backend reload is enabled; "
             "restart MBE without --reload"
         )
-    worker_name = f"v5-formal-worker-{group_id}"
-    group["status"] = "starting"
-    group["worker_pid"] = os.getpid()
-    group["worker_thread"] = worker_name
-    group["worker_heartbeat_at"] = datetime.now(UTC).isoformat()
-    group["execution_policy"] = _execution_policy(group)
-    write_group(group)
-    worker = threading.Thread(target=_worker, args=(group_id,), name=worker_name, daemon=True)
-    worker.start()
+    owner = None
+    if group.get("execution_backend") == "real_cluster":
+        owner = try_file_lock(group_dir(group_id) / "worker.lock")
+        if owner is None:
+            return
+
+    def owned_worker(value: str) -> None:
+        try:
+            _worker(value)
+        finally:
+            if owner is not None:
+                owner.close()
+
+    try:
+        if owner is not None:
+            group = read_group(group_id)
+            if group.get("status") != "queued":
+                owner.close()
+                return
+        worker_name = f"v5-formal-worker-{group_id}"
+        group["status"] = "starting"
+        group["worker_pid"] = os.getpid()
+        group["worker_thread"] = worker_name
+        group["worker_heartbeat_at"] = datetime.now(UTC).isoformat()
+        group["execution_policy"] = _execution_policy(group)
+        write_group(group)
+        worker = threading.Thread(target=owned_worker, args=(group_id,), name=worker_name, daemon=True)
+        worker.start()
+    except BaseException:
+        if owner is not None:
+            owner.close()
+        raise
 
 
 def worker_active(group_id: str) -> bool:
     worker_name = f"v5-formal-worker-{group_id}"
-    return any(
+    if any(
         thread.name == worker_name and thread.is_alive()
         for thread in threading.enumerate()
-    )
+    ):
+        return True
+    try:
+        path = group_dir(group_id) / "worker.lock"
+    except ValueError:
+        return False
+    if not path.is_file():
+        return False
+    owner = try_file_lock(path)
+    if owner is None:
+        return True
+    owner.close()
+    return False
+
+
+_FORMAL_CLUSTER_SLOT = threading.Lock()
 
 
 def _worker(group_id: str) -> None:
+    has_slot = False
     try:
+        if read_group(group_id).get("execution_backend") == "real_cluster":
+            while not (has_slot := _FORMAL_CLUSTER_SLOT.acquire(timeout=2)):
+                if read_group(group_id).get("cancel_requested"):
+                    finalize_cancelled(group_id)
+                    return
+                _write_worker_heartbeat(group_id)
         _run_worker(group_id)
     except Exception as exc:
         group = read_group(group_id)
@@ -806,6 +854,9 @@ def _worker(group_id: str) -> None:
         group["bundle_path"] = str(group_dir(group_id) / "artifacts.zip")
         write_group(group)
         _try_build_bundle(group_dir(group_id), group)
+    finally:
+        if has_slot:
+            _FORMAL_CLUSTER_SLOT.release()
 
 
 def _run_worker(group_id: str) -> None:
@@ -845,16 +896,24 @@ def _run_worker(group_id: str) -> None:
         child_started_at = datetime.now(UTC).isoformat()
         _write_worker_heartbeat(group_id, child_id=child_id, child_started_at=child_started_at)
         child = {
-            **row,
+            **{key: value for key, value in row.items() if key != "_v6_effective_spec"},
             "child_run_id": child_id,
             "run_group_id": group_id,
-            "status": "running",
+            "status": "starting" if backend == "real_cluster" and "v6" in row and not row.get("blockers") else "running",
             "attempt": attempt_number,
         }
         write_child(group_id, child)
         _refresh_child_counts(group, children(group_id))
         write_group(group)
-        write_attempt(group_id, child_id, {"attempt_number": attempt_number, "status": "running", "started_at": child_started_at})
+        attempt = {"attempt_number": attempt_number, "status": child["status"], "started_at": child_started_at}
+        write_attempt(group_id, child_id, attempt)
+
+        def record_run_started(run_id: str) -> None:
+            attempt["run_id"] = run_id
+            attempt["status"] = "running"
+            write_attempt(group_id, child_id, attempt)
+            child["status"] = "running"
+            write_child(group_id, child)
         stop_after_child = False
         policy = _execution_policy(read_group(group_id))
         try:
@@ -874,7 +933,7 @@ def _run_worker(group_id: str) -> None:
                     timeout_seconds=int(policy["child_wall_timeout_seconds"]),
                     heartbeat_callback=lambda: _write_worker_heartbeat(group_id, child_id=child_id, child_started_at=child_started_at),
                     heartbeat_interval_seconds=float(policy["worker_heartbeat_seconds"]),
-                    runtime_context={"run_group_id": group_id, "child_run_id": child_id},
+                    runtime_context={"run_group_id": group_id, "child_run_id": child_id, **({"on_run_started": record_run_started} if "v6" in row else {})},
                 )
                 if result["status"] != "completed":
                     metrics = {}
@@ -928,6 +987,14 @@ def _run_worker(group_id: str) -> None:
                 )
             else:
                 child.update({"status": "blocked", "error": "simulation dispatch is not yet bound to the V3 logical runtime adapter", "paper_candidate": False})
+        except ClusterWaitCancelled as exc:
+            child.update({
+                "status": "cancelled",
+                "execution_status": "cancelled",
+                "formal_eligibility": False,
+                "error": str(exc),
+                "paper_candidate": False,
+            })
         except V5CompatibilityError as exc:
             child.update({
                 "status": "blocked",
@@ -991,7 +1058,7 @@ def _run_worker(group_id: str) -> None:
         except Exception as exc:  # preserve failure evidence for result center and retry policy
             child.update({"status": "failed", "error": str(exc), "paper_candidate": False})
         write_child(group_id, child)
-        write_attempt(group_id, child_id, {"attempt_number": attempt_number, "status": child["status"], "finished_at": datetime.now(UTC).isoformat(), "result": child.get("result"), "metrics": child.get("metrics"), "error": child.get("error")})
+        write_attempt(group_id, child_id, {"attempt_number": attempt_number, **({"run_id": attempt["run_id"], "started_at": child_started_at} if "run_id" in attempt else {}), "status": child["status"], "finished_at": datetime.now(UTC).isoformat(), "result": child.get("result"), "metrics": child.get("metrics"), "error": child.get("error")})
         if bool(policy.get("auto_cold_archive_terminal_children", True)) and bool(policy.get("auto_cold_archive_delete_raw", True)):
             _write_worker_heartbeat(group_id, child_id=child_id, child_started_at=child_started_at)
             v5_formal_artifact_storage.auto_archive_terminal_child(
@@ -1920,6 +1987,17 @@ def _refresh_child_counts(group: dict, items: list[dict]) -> None:
 
 
 def _spec_for(plan: V5FormalExperimentPlan, row: dict, *, formal_plan_config_id: str | None = None):
+    if "_v6_effective_spec" in row:
+        spec = V5ExperimentSpec.model_validate(row["_v6_effective_spec"])
+        resolved = validate_spec(spec)
+        if not resolved.valid:
+            raise V5CompatibilityError(resolved.blockers)
+        versions = {item.plugin_id: STORE.get(item.plugin_id).version for item in resolved.resolved_plugins}
+        plugins = [item.model_dump(mode="json") for item in resolved.resolved_plugins]
+        if versions != row["v6"]["plugin_versions"] or v6_digest(plugins) != row["v6"]["resolved_plugins_digest"]:
+            raise ValueError("mechanism registry changed since the V6 Child was frozen")
+        spec.formal_plan_config_id = formal_plan_config_id or spec.formal_plan_config_id
+        return spec
     spec = plan.base_spec.model_copy(deep=True)
 
     topology_point = dict(row.get("topology_point") or {})

@@ -2133,6 +2133,7 @@ pre {
 
 .v5-method-summary {
   align-content: start;
+  grid-template-columns: minmax(0, 1fr);
   min-width: 0;
   position: sticky;
   top: 1rem;
@@ -2142,6 +2143,8 @@ pre {
   border-bottom: 1px solid #e2e8f0;
   display: grid;
   gap: 0.45rem;
+  grid-template-columns: minmax(0, 1fr);
+  overflow-wrap: anywhere;
   padding-bottom: 0.65rem;
 }
 
@@ -2184,6 +2187,8 @@ pre {
   color: #3730a3;
   font-size: 0.74rem;
   font-weight: 850;
+  max-width: 100%;
+  overflow-wrap: anywhere;
   padding: 0.24rem 0.5rem;
 }
 

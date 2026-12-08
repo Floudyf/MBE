@@ -7,7 +7,7 @@ test("saves a V5 method profile and executes the complete Formal workflow", asyn
   let configId = "";
 
   try {
-    await page.goto("/?e2e=1");
+    await page.goto("/?workspace=legacy&e2e=1");
     await expect(page.getByTestId("v5-method-design-page")).toBeVisible();
     const navigation = page.getByTestId("primary-navigation");
     await expect(navigation.getByRole("button", { name: "① 实验设计", exact: true })).toBeVisible();

@@ -18,6 +18,9 @@ from backend.app.api.v5_experiment_spec import router as v5_experiment_spec_rout
 from backend.app.api.v5_real_cluster import router as v5_real_cluster_router
 from backend.app.api.v5_formal_experiments import router as v5_formal_experiments_router
 from backend.app.api.v5_datasets import router as v5_datasets_router
+from backend.app.api.v6_experiments import router as v6_experiments_router
+from backend.app.api.v6_workspace import router as v6_workspace_router
+from backend.app.api.v6_committee_simulations import router as v6_committee_simulations_router
 from backend.app.models.v3_composer_draft import V3ComposerDraftRequest
 from backend.app.models.v3_saved_config import V3SavedConfigCreateRequest, V3SavedConfigUpdateRequest
 from backend.app.services.config_validator_v2 import validate_planned_topology_file
@@ -70,6 +73,9 @@ app.include_router(v5_experiment_spec_router)
 app.include_router(v5_real_cluster_router)
 app.include_router(v5_formal_experiments_router)
 app.include_router(v5_datasets_router)
+app.include_router(v6_experiments_router)
+app.include_router(v6_workspace_router)
+app.include_router(v6_committee_simulations_router)
 
 ABLATION_PRESETS = {
     "baseline_hash_only": {"routing_policy": "hash", "dual_track_enabled": False, "hot_update_aggregation_enabled": False},

@@ -12,7 +12,7 @@ from backend.app.services.v5_formal_run_store import children, create_group, rea
 from backend.app.services.v5_formal_scheduler import DEFAULT_FORMAL_EXECUTION_POLICY, finalize_cancelled, list_resume_candidates, reconcile_stale_group, resume_selected, resume_unfinished, start, worker_active
 from backend.app.services.v5_formal_artifact_catalog import read_catalog, safe_artifact_name
 from backend.app.services.v5_formal_dto import V5FormalChildResponse, V5FormalRunGroupDetailResponse, child_detail as child_detail_dto, child_summary, group_detail, group_summary
-from backend.app.services.v5_formal_plan_validator import FormalPlanValidationError, validate_request
+from backend.app.services.v5_formal_plan_validator import FormalPlanValidationError, ValidatedFormalPlan, validate_request
 from backend.app.services.v5_reproducibility_bundle import build as build_reproducibility_bundle
 from backend.app.services import v5_cleanup_service, v5_formal_artifact_storage, v5_timeout_extrapolation_backfill
 
@@ -35,10 +35,16 @@ def create_run_group(payload: V5FormalRunRequest) -> dict:
         checked = validate_request(payload)
     except FormalPlanValidationError as exc:
         raise HTTPException(422, str(exc)) from exc
+    return start_validated_group(payload.execution_backend, checked)
+
+
+def start_validated_group(backend: str, checked: ValidatedFormalPlan, *, v6: dict | None = None) -> dict:
     plan = checked.plan.model_dump()
+    v6 = dict(v6) if v6 else None
+    v6_request = v6.pop("reproduction_request", None) if v6 else None
     group = create_group(
         {
-            "execution_backend": payload.execution_backend,
+            "execution_backend": backend,
             "runtime_truth": "v5_real_cluster_candidate",
             "formal_experiment_profile": _formal_experiment_profile(plan, checked.rows),
             "plan": plan,
@@ -53,6 +59,8 @@ def create_run_group(payload: V5FormalRunRequest) -> dict:
             "not_started_child_runs": len(checked.rows),
             "execution_policy": dict(DEFAULT_FORMAL_EXECUTION_POLICY),
             "max_concurrent_real_clusters": 1,
+            **({"v6": v6} if v6 else {}),
+            **({"v6_reproduction_request": v6_request} if v6_request is not None else {}),
         }
     )
     start(group["run_group_id"])

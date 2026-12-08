@@ -22,6 +22,7 @@ from backend.app.services.v5_compatibility_engine import V5CompatibilityError
 from backend.app.services import v5_artifact_storage, v5_real_cluster_artifacts, v5_observability_metrics
 from backend.app.services.v5_artifact_contract import evaluate_expected_artifacts, write_run_artifact_catalog
 from backend.app.services.v5_timeout_extrapolation import analyze_run_timeout_extrapolation
+from backend.app.services.v6_cluster_coordination import ClusterLease, ClusterWaitCancelled, cluster_slot
 
 
 RUNS_ROOT = V5_REAL_CLUSTER_RUNS_ROOT
@@ -276,6 +277,8 @@ def _run_supervisor_process(
     stdout_path = run_dir / "supervisor_stdout.log"
     stderr_path = run_dir / "supervisor_stderr.log"
     popen_kwargs: dict = {}
+    if (runtime_context or {}).get("v6_live_observation"):
+        popen_kwargs["env"] = {**os.environ, "MBE_V6_LIVE_OBSERVATION": "1"}
     if os.name == "nt":
         popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
     else:
@@ -567,9 +570,37 @@ def run(
 ) -> dict:
     if spec.execution_backend != "real_cluster":
         raise ValueError("real cluster endpoint requires execution_backend=real_cluster; no fallback is available")
+    with cluster_slot(cancel_check=cancel_check, heartbeat=heartbeat_callback) as lease:
+        return _run_with_cluster_lease(
+            spec, lease, cancel_check=cancel_check, timeout_seconds=timeout_seconds,
+            heartbeat_callback=heartbeat_callback, heartbeat_interval_seconds=heartbeat_interval_seconds,
+            runtime_context=runtime_context,
+        )
+
+
+def _run_with_cluster_lease(
+    spec: V5ExperimentSpec,
+    lease: ClusterLease,
+    *,
+    cancel_check: Callable[[], bool] | None,
+    timeout_seconds: int | None,
+    heartbeat_callback: Callable[[], None] | None,
+    heartbeat_interval_seconds: float,
+    runtime_context: dict | None,
+) -> dict:
     run_id = "v5_" + datetime.now(UTC).strftime("%Y%m%d_%H%M%S_") + uuid4().hex[:8]
     run_dir = RUNS_ROOT / run_id
     run_dir.mkdir(parents=True, exist_ok=False)
+    runtime_context = dict(runtime_context or {})
+    on_run_started = runtime_context.pop("on_run_started", None)
+    if callable(on_run_started):
+        on_run_started(run_id)
+    v6_run = callable(on_run_started) or spec.v6_management is not None or bool(spec.fault_policy.get("v6_delay_events"))
+    if v6_run:
+        runtime_context["v6_live_observation"] = True
+        from backend.app.services.v6_run_identity import runtime_source_identity, write_run_identity
+
+        source_before = runtime_source_identity(ROOT)
     _ensure_start_disk_capacity(run_dir, run_id)
     # MBE_FW_RUNPREP_V1_HEARTBEAT: the Go watchdog starts after compile_plan,
     # so keep worker heartbeat fresh and write a separate preparation receipt.
@@ -609,6 +640,9 @@ def run(
     command = ["go", "run", "./cmd/mbe-supervisor", "--mode", "v5-real-cluster", "--plan", str(plan_path), "--data-dir", str(run_dir)]
     runner_timeout_seconds = _resolve_runner_timeout_seconds(spec, timeout_seconds)
 
+    if cancel_check is not None and cancel_check():
+        raise ClusterWaitCancelled("real-cluster launch cancelled before starting supervisor")
+    lease.mark_supervisor(run_dir)
     returncode, stdout, stderr, cancelled, timed_out = _run_supervisor_process(
         command,
         run_dir,
@@ -618,10 +652,14 @@ def run(
         heartbeat_interval_seconds=heartbeat_interval_seconds,
         runtime_context=runtime_context,
     )
+    if returncode == 0:
+        lease.supervisor_finished()
     if cancelled:
         return _cancelled_run_result(run_id, run_dir, stdout, stderr)
     if timed_out:
         return _timed_out_run_result(run_id, run_dir, stdout, stderr, runner_timeout_seconds)
+    if v6_run:
+        write_run_identity(run_dir, source_before, runtime_source_identity(ROOT), plan.plan_digest)
 
     resource_guard_path = run_dir / "resource_guard.json"
     resource_guard_triggered = resource_guard_path.is_file() or "real cluster stopped by disk-pressure guard" in (stderr or "")
@@ -679,6 +717,25 @@ def run(
 
     write_run_artifact_catalog(run_dir, run_id=run_id)
     summary = v5_real_cluster_artifacts.read_summary(run_dir)
+    if plan.v6_management is not None:
+        from backend.app.services.v6_management_metrics import summarize_management
+        from backend.app.services.v6_management_research import write_research_summary
+
+        management_summary = summary.setdefault("management", {})
+        research = plan.v6_management.get("research") is not None
+        if management_summary.get("correctness_passed") is True:
+            try:
+                management_summary["metrics"] = summarize_management(
+                    run_dir / "management", plan.v6_management["operations"], allow_incomplete=research,
+                )
+            except (OSError, TypeError, KeyError, ValueError) as exc:
+                management_summary["metrics_error"] = str(exc)
+        if research:
+            runtime = management_summary.get("research")
+            try:
+                management_summary["research"] = write_research_summary(run_dir, plan.v6_management, runtime=runtime)
+            except (OSError, TypeError, KeyError, ValueError) as exc:
+                management_summary["research"] = {"status": "evidence_unavailable", "reason": type(exc).__name__, "runtime": runtime}
     summary["initial_state_digest"] = _initial_state_digest(run_dir)
     summary["logical_initial_state_digest"] = _logical_initial_state_digest(run_dir)
     summary["state_home_mapping_digest"] = _state_home_mapping_digest(run_dir)
@@ -1112,6 +1169,10 @@ def _status_fields(returncode: int, execution_gate: dict, artifact_gate: dict) -
 
 def _completion_gate(run_dir: Path, summary: dict) -> dict:
     blockers: list[str] = []
+    if "management" in summary and summary["management"].get("correctness_passed") is not True:
+        blockers.append("management:missing_verified_configuration")
+    if "network_environment" in summary and summary["network_environment"].get("correctness_passed") is not True:
+        blockers.append("network_environment:missing_verified_activation_or_restoration")
     drain = _read_json(run_dir / "drain_status.json")
     finality = _read_json(run_dir / "finality_summary.json")
     if drain.get("completion_reason") != "drain_quiescent":

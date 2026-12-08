@@ -2,7 +2,7 @@ import { expect, test } from "@playwright/test";
 
 test("previews and runs a V5 real-cluster Formal RunGroup", async ({ page }) => {
   test.setTimeout(180_000);
-  await page.goto("/");
+  await page.goto("/?workspace=legacy");
   await page.locator(".final-sidebar").getByRole("button", { name: "② 运行实验", exact: true }).click();
   await expect(page.getByTestId("v5-formal-run-page")).toBeVisible();
   await expect(page.getByTestId("v5-run-method-v5_catalog_default")).toHaveCount(0);
@@ -63,7 +63,7 @@ test("previews and runs a V5 real-cluster Formal RunGroup", async ({ page }) => 
 });
 
 test("selecting Groundhog preserves the user-selected multi-shard topology and keeps the real-cluster start path available", async ({ page }) => {
-  await page.goto("/");
+  await page.goto("/?workspace=legacy");
   await page.locator(".final-sidebar").getByRole("button", { name: "② 运行实验", exact: true }).click();
   await expect(page.getByTestId("v5-formal-run-page")).toBeVisible();
 
@@ -101,7 +101,7 @@ test("selecting Groundhog preserves the user-selected multi-shard topology and k
 
 
 test("mixed Groundhog and non-Groundhog methods keep their own paired block producer and executor", async ({ page }) => {
-  await page.goto("/");
+  await page.goto("/?workspace=legacy");
   await page.locator(".final-sidebar").getByRole("button", { name: "② 运行实验", exact: true }).click();
   await expect(page.getByTestId("v5-formal-run-page")).toBeVisible();
 

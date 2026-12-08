@@ -1,5 +1,5 @@
 // MBE_V5_RESULTS_UI_TRUTH_CN_FINAL_20260814_V5
-import { useMemo, useState } from "react";
+import { useMemo, useState, type ReactNode } from "react";
 import type {
   V5ArtifactStorageGroup,
   V5FormalAggregate,
@@ -17,7 +17,7 @@ import V5MetricHelp from "./V5MetricHelp";
 import { reportedTpsSample } from "../../v5TimeoutExtrapolation";
 import V5ResourceNetworkPanel from "./V5ResourceNetworkPanel";
 
-type Tab = "overview" | "performance" | "observability" | "mechanism" | "children" | "artifacts";
+type Tab = "overview" | "performance" | "observability" | "mechanism" | "children" | "artifacts" | "scenario";
 
 type Props = {
   group: V5FormalRunGroup;
@@ -35,6 +35,9 @@ type Props = {
   onArchiveStorage?: () => void;
   onRestoreStorage?: () => void;
   storageBusyAction?: "compact" | "archive" | "restore" | "";
+  workbench?: boolean;
+  initialTab?: "artifacts";
+  scenario?: { label: string; content: ReactNode };
 };
 
 const tabs: Array<{ id: Tab; label: string }> = [
@@ -47,13 +50,15 @@ const tabs: Array<{ id: Tab; label: string }> = [
 ];
 
 export default function V5ResultsDashboard(props: Props) {
-  const [tab, setTab] = useState<Tab>("overview");
+  const [selectedTab, setTab] = useState<Tab>(props.initialTab ?? "overview");
+  const tab = selectedTab === "scenario" && !props.scenario ? "overview" : selectedTab;
+  const pageTabs = props.scenario ? [...tabs, { id: "scenario" as const, label: props.scenario.label }] : tabs;
   const { group, children } = props;
   const context = useMemo(() => experimentContext(group, children), [group, children]);
   return <section className="final-card wide v5-results-dashboard" data-testid="v5-results-dashboard">
     <header className="v5-dashboard-header">
       <div>
-        <p className="eyebrow">论文实验结果看板</p>
+        {!props.workbench && <p className="eyebrow">论文实验结果看板</p>}
         <h2>{group.plan?.name ?? group.plan_name ?? "V5 正式实验"}</h2>
         <div className="v5-dashboard-context-line">
           <code>{group.run_group_id}</code>
@@ -70,14 +75,15 @@ export default function V5ResultsDashboard(props: Props) {
         <HeaderKPI label="方法数" value={String(context.methodCount)} />
       </div>
     </header>
-    <nav className="v5-results-tabs" aria-label="V5 结果页面分区">{tabs.map((item) => <button key={item.id} type="button" className={tab === item.id ? "active" : ""} aria-selected={tab === item.id} onClick={() => setTab(item.id)}>{item.label}</button>)}</nav>
+    <nav className="v5-results-tabs" aria-label="结果页面分区">{pageTabs.map((item) => <button key={item.id} type="button" className={tab === item.id ? "active" : ""} aria-selected={tab === item.id} onClick={() => setTab(item.id)}>{props.workbench ? item.label.replace(/^\S\s/, "") : item.label}</button>)}</nav>
     <div className="v5-dashboard-tab-body">
       {tab === "overview" && <Overview group={group} aggregate={props.aggregate} analysis={props.analysis} children={children} />}
       {tab === "performance" && <Performance group={group} analysis={props.analysis} children={children} />}
       {tab === "observability" && <V5ResourceNetworkPanel children={children} />}
       {tab === "mechanism" && <V5MechanismAnalysis children={children} />}
-      {tab === "children" && <ChildrenPanel group={group} children={children} selectedChild={props.selectedChild} selectedChildId={props.selectedChildId} onSelectChild={props.onSelectChild} />}
+      {tab === "children" && <ChildrenPanel group={group} children={children} selectedChild={props.selectedChild} selectedChildId={props.selectedChildId} onSelectChild={props.onSelectChild} filterable={props.workbench} />}
       {tab === "artifacts" && <V5EvidencePanel groupId={group.run_group_id} catalog={props.catalog} children={children} storage={props.storage} onRebuild={props.onRebuild} rebuilding={props.rebuilding} onCompactStorage={props.onCompactStorage} onArchiveStorage={props.onArchiveStorage} onRestoreStorage={props.onRestoreStorage} storageBusyAction={props.storageBusyAction} />}
+      {tab === "scenario" && props.scenario?.content}
     </div>
   </section>;
 }
@@ -206,12 +212,27 @@ function PipelineTable({ children }: { children: V5FormalChildRun[] }) {
   return <section className="v5-dashboard-section"><h3>流水线吞吐诊断</h3><p className="muted">输入端、内存池接纳、逻辑终态与最终端到端吞吐并列，避免把输入负载波动误判为执行器性能。</p><div className="table-wrap"><table><thead><tr><th>方法</th><th>提交 TPS</th><th>内存池接纳 TPS</th><th>逻辑终态 TPS</th><th>端到端 TPS</th></tr></thead><tbody>{rows.map((row) => <tr key={`pipe-${row.id}`}><td>{row.name}</td><td>{formatNumber(row.meanMetric("observed_submission_tps"), 2)}</td><td>{formatNumber(row.meanMetric("observed_mempool_admission_tps"), 2)}</td><td>{formatNumber(row.meanMetric("logical_finality_tps"), 2)}</td><td>{formatNumber(row.meanMetric("end_to_end_tps"), 2)}</td></tr>)}</tbody></table></div></section>;
 }
 
-function ChildrenPanel({ group, children, selectedChild, selectedChildId, onSelectChild }: { group: V5FormalRunGroup; children: V5FormalChildRun[]; selectedChild: V5FormalChildRun | null; selectedChildId: string; onSelectChild: (childId: string) => void }) {
-  return <section className="v5-dashboard-section" data-testid="v5-dashboard-children"><h3>子实验</h3><p className="muted">主表只保留排查重复运行所需字段；点击行后在下方查看完整子实验依据。TPS 后的 * 表示 60 分钟 hard timeout 后由稳定尾部外推，原始执行状态仍保持失败/超时。</p><div className="table-wrap"><table><thead><tr><th>方法</th><th>随机种子</th><th>重复序号</th><th>实际工作线程</th><th>TPS</th><th>P99</th><th>平均 CPU 核</th><th>峰值 RSS</th><th>网络流量</th><th>消息/终态交易</th><th>最终确认</th><th>有效性</th></tr></thead><tbody>{children.map((child) => {
+const childFilters = [
+  { id: "method", label: "方法", value: (child: V5FormalChildRun) => child.method.display_name },
+  { id: "scan", label: "扫描值", value: (child: V5FormalChildRun) => child.scan_value || "" },
+  { id: "seed", label: "随机种子", value: (child: V5FormalChildRun) => String(child.seed) },
+  { id: "repeat", label: "重复序号", value: (child: V5FormalChildRun) => String(child.repeat_index + 1) },
+  { id: "attempt", label: "最新尝试", value: (child: V5FormalChildRun) => child.attempt ? String(child.attempt) : "" },
+] as const;
+
+function ChildrenPanel({ group, children, selectedChild, selectedChildId, onSelectChild, filterable }: { group: V5FormalRunGroup; children: V5FormalChildRun[]; selectedChild: V5FormalChildRun | null; selectedChildId: string; onSelectChild: (childId: string) => void; filterable?: boolean }) {
+  const [filters, setFilters] = useState<Partial<Record<(typeof childFilters)[number]["id"], string>>>({});
+  const visible = filterable ? children.filter((child) => childFilters.every(({ id, value }) => !filters[id] || filters[id] === value(child))) : children;
+  return <section className="v5-dashboard-section" data-testid="v5-dashboard-children"><h3>子实验</h3><p className="muted">点击行后在下方查看完整子实验依据。TPS 后的 * 表示 60 分钟硬超时后由稳定尾部外推，原始执行状态仍保持失败或超时。</p>
+    {filterable && <div className="wb-filters">{childFilters.map(({ id, label, value }) => {
+      const choices = [...new Set(children.map(value).filter(Boolean))];
+      return <label key={id}><span>{label}</span><select aria-label={label} value={filters[id] ?? ""} onChange={(event) => setFilters((current) => ({ ...current, [id]: event.target.value }))}><option value="">全部</option>{choices.map((choice) => <option key={choice}>{choice}</option>)}</select></label>;
+    })}<span className="wb-muted">{visible.length} / {children.length} 个子实验</span></div>}
+    <div className="table-wrap"><table><thead><tr><th>方法</th><th>随机种子</th><th>重复序号</th><th>实际工作线程</th><th>TPS</th><th>P99</th><th>平均 CPU 核</th><th>峰值 RSS</th><th>网络流量</th><th>消息/终态交易</th><th>最终确认</th><th>有效性</th></tr></thead><tbody>{visible.map((child) => {
     const selected = child.child_run_id === selectedChildId;
     const tpsSample = reportedTpsSample(child);
     return <tr key={child.child_run_id} className={selected ? "selected-row" : ""} onClick={() => onSelectChild(child.child_run_id)}><td><button type="button" className="v5-child-method-button" title={child.method?.display_name ?? child.method_config_id}>{shortMethodLabel(child.method_config_id, child.method?.display_name ?? child.method_config_id)}</button></td><td>{child.seed}</td><td>{child.repeat_index + 1}</td><td>{formatNumber(effectiveWorker(group, child), 0)}</td><td title={tpsSample?.estimated ? "60min hard timeout 后由稳定尾部外推的预计完整工作负载 TPS" : undefined}>{tpsSample ? `${formatNumber(tpsSample.value, 2)}${tpsSample.estimated ? "*" : ""}` : "—"}</td><td>{formatMs(metric(child, "p99_finality_ms"))}</td><td>{formatNumber(metric(child, "average_cluster_cpu_cores"), 3)}</td><td>{formatBytes(metric(child, "cluster_rss_peak_bytes"))}</td><td>{formatBytes(metric(child, "delivered_network_bytes"))}</td><td>{formatNumber(metric(child, "network_messages_per_terminal_tx"), 3)}</td><td>{formatNumber(metric(child, "finalized_unique_logical_tx_count"), 0)}</td><td>{child.individual_result_valid === false ? "结果无效" : child.paper_candidate === false ? "比较受限" : child.status === "completed" ? "有效" : statusText(child.status)}</td></tr>;
-  })}</tbody></table></div><div className="v5-child-detail-shell"><V5ChildDetail child={selectedChild} /></div></section>;
+  })}</tbody></table></div><div className="v5-child-detail-shell"><V5ChildDetail child={visible.some((child) => child.child_run_id === selectedChildId) ? selectedChild : null} /></div></section>;
 }
 
 function TimeoutExtrapolationSummary({ children }: { children: V5FormalChildRun[] }) {

@@ -337,6 +337,53 @@ def test_zipf_supported_alphas_preserve_real_rows_and_raise_concentration(tmp_pa
         materialize(path, tmp_path / "cache", dataset_id="dcl_sales_polygon_271868", source_sha256=canonical["source_sha256"], requested_tx_count=10_000, seed=17, variant_mode="contract_zipf", target_alpha=0.1, skew_axis="contract")
 
 
+def test_v6_zipf_matching_holds_source_window_and_draw_seed_constant(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    source = tmp_path / "source.csv"
+    _write_source(source, 400, contracts=24)
+    monkeypatch.setattr(plane, "ROOT", tmp_path)
+    monkeypatch.setattr(plane, "MANIFEST_ROOT", _write_preview_manifest(tmp_path, source, count=400))
+    cache_root = tmp_path / "cache"
+    monkeypatch.setattr(plane, "WORKLOAD_CACHE_ROOT", cache_root)
+    common = {"requested_tx_count": 100, "variant_mode": "key_zipf", "skew_axis": "contract"}
+    policy = {plane.BASE_WINDOW_POLICY_FIELD: plane.V6_ZIPF_MATCHED_WINDOW_POLICY}
+    legacy = []
+    matched = []
+    event_sequences = []
+    for alpha in (0.2, 1.2):
+        legacy_variant = plane.materialize_request(_preview_request(**common, target_alpha=alpha))
+        legacy.append(legacy_variant)
+        request = _preview_request(**common, target_alpha=alpha, variant_parameters=policy)
+        preview = plane.preview_workload(request)
+        materialized = plane.materialize_request(request)
+        assert not preview.blockers
+        assert materialized.variant_parameters == policy | {"target_alpha": alpha, "skew_axis": "contract"}
+        assert materialized.no_fallback and materialized.actual_tx_count == 100
+        for key in ("base_window_sha256", "start_offset", "end_offset", "selection_digest"):
+            assert preview.selected_window_preview[key] == materialized.summary[key]
+        assert plane.materialize_request(request).materialized_sha256 == materialized.materialized_sha256
+        assert legacy_variant.materialized_id != materialized.materialized_id
+        assert plane.materialize_request(_preview_request(**common, target_alpha=alpha)).materialized_sha256 == legacy_variant.materialized_sha256
+        matched.append(materialized)
+        event_sequences.append([row["source_event_id"] for row in _records(cache_root / materialized.materialized_relative_path)])
+
+    for key in ("base_window_sha256", "start_offset", "end_offset"):
+        assert matched[0].summary[key] == matched[1].summary[key]
+    assert plane._zipf_seed(matched[0].summary, matched[0].summary["base_window_sha256"]) == plane._zipf_seed(matched[1].summary, matched[1].summary["base_window_sha256"])
+    assert matched[0].source_sha256 == matched[1].source_sha256
+    assert matched[0].canonical_sha256 == matched[1].canonical_sha256
+    assert matched[0].materialized_id != matched[1].materialized_id
+    assert matched[0].materialized_sha256 != matched[1].materialized_sha256
+    assert event_sequences[0] != event_sequences[1]
+    assert plane._zipf_seed(legacy[0].summary, legacy[0].summary["base_window_sha256"]) == (
+        f"{legacy[0].dataset_id}|{legacy[0].source_sha256}|{legacy[0].summary['base_window_sha256']}|"
+        f"contract|0.2|{legacy[0].seed}|{plane.GENERATOR_VERSION}"
+    )
+    invalid = _preview_request(requested_tx_count=100, variant_parameters=policy)
+    assert "matched base windows require contiguous Zipf-derived replay" in plane.preview_workload(invalid).blockers
+    with pytest.raises(WorkloadDataError, match="unsupported base window policy"):
+        plane.materialize_request(_preview_request(**common, target_alpha=0.2, variant_parameters={plane.BASE_WINDOW_POLICY_FIELD: "future_policy"}))
+
+
 def test_canonical_hash_mismatch_is_not_reused(tmp_path: Path) -> None:
     source = tmp_path / "source.csv"
     _write_source(source, 4)

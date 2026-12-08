@@ -22,12 +22,12 @@ type processResourceSample struct {
 type resourceProbeFunc func(pid int) (processResourceSample, error)
 
 type clusterResourceSample struct {
-	TimestampMS          int64
-	ClusterCPUTimeMS     float64
-	ClusterRSSBytes      uint64
-	SampledProcessCount  int
-	ExpectedProcessCount int
-	FailedProcessCount   int
+	TimestampMS          int64   `json:"timestamp_ms"`
+	ClusterCPUTimeMS     float64 `json:"cluster_cpu_time_ms"`
+	ClusterRSSBytes      uint64  `json:"cluster_rss_bytes"`
+	SampledProcessCount  int     `json:"sampled_process_count"`
+	ExpectedProcessCount int     `json:"expected_process_count"`
+	FailedProcessCount   int     `json:"failed_process_count"`
 }
 
 type resourceSampler struct {
@@ -42,14 +42,16 @@ type resourceSampler struct {
 	startOnce sync.Once
 	stopOnce  sync.Once
 	writeOnce sync.Once
+	liveDir   string
 }
 
-func startResourceSampler(processes []v5NodeProcess, interval time.Duration) *resourceSampler {
+func startResourceSampler(processes []v5NodeProcess, interval time.Duration, liveDir string) *resourceSampler {
 	mode := strings.ToLower(strings.TrimSpace(os.Getenv("MBE_V5_RESOURCE_SAMPLER")))
 	if mode == "0" || mode == "off" || mode == "false" || mode == "disabled" {
 		return nil
 	}
 	s := newResourceSampler(processes, interval, sampleProcessResource)
+	s.liveDir = liveDir
 	s.Start()
 	return s
 }
@@ -78,12 +80,21 @@ func (s *resourceSampler) Start() {
 		go func() {
 			defer close(s.done)
 			s.capture()
+			s.publishLive()
 			ticker := time.NewTicker(s.interval)
 			defer ticker.Stop()
+			var publishTicks <-chan time.Time
+			if s.liveDir != "" {
+				liveTicker := time.NewTicker(2 * time.Second)
+				defer liveTicker.Stop()
+				publishTicks = liveTicker.C
+			}
 			for {
 				select {
 				case <-ticker.C:
 					s.capture()
+				case <-publishTicks:
+					s.publishLive()
 				case <-s.stop:
 					s.capture()
 					return
@@ -91,6 +102,29 @@ func (s *resourceSampler) Start() {
 			}
 		}()
 	})
+}
+
+func (s *resourceSampler) publishLive() {
+	if s.liveDir == "" {
+		return
+	}
+	s.mu.Lock()
+	points := append([]clusterResourceSample(nil), s.samples[max(0, len(s.samples)-120):]...)
+	s.mu.Unlock()
+	data, err := json.Marshal(map[string]any{"points": points, "sample_interval_ms": s.interval.Milliseconds()})
+	if err != nil {
+		return
+	}
+	temp, err := os.CreateTemp(s.liveDir, ".resource-*.json")
+	if err != nil {
+		return
+	}
+	defer os.Remove(temp.Name())
+	_, writeErr := temp.Write(data)
+	closeErr := temp.Close()
+	if writeErr == nil && closeErr == nil {
+		_ = os.Rename(temp.Name(), filepath.Join(s.liveDir, "resource_usage_live.json"))
+	}
 }
 
 func (s *resourceSampler) capture() clusterResourceSample {

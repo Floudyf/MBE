@@ -4,7 +4,7 @@ import { selectOnlyMethod, selectOnlySuite } from "./v5-formal-test-helpers";
 
 test("shows persisted V5 results, runtime evidence, and real artifacts", async ({ page, request }) => {
   test.setTimeout(180_000);
-  await page.goto("/?e2e=1");
+  await page.goto("/?workspace=legacy&e2e=1");
   await page.locator(".final-sidebar nav").first().getByRole("button").nth(1).click();
   await selectOnlySuite(page, "main_experiment");
   await selectOnlyMethod(page, "hash_block_stm");

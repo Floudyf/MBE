@@ -1,7 +1,7 @@
 import { expect, test } from "@playwright/test";
 
 async function openFormalRunPage(page: import("@playwright/test").Page) {
-  await page.goto("/?e2e=1");
+  await page.goto("/?workspace=legacy&e2e=1");
   await page.locator(".final-sidebar").getByRole("button", { name: "② 运行实验", exact: true }).click();
   await expect(page.getByTestId("v5-formal-run-page")).toBeVisible();
 }

@@ -2,7 +2,7 @@ import { expect, test } from "@playwright/test";
 import { selectOnlySuite } from "./v5-formal-test-helpers";
 
 test("comparison preview expands the formal four methods across seeds", async ({ page }) => {
-  await page.goto("/");
+  await page.goto("/?workspace=legacy");
   await page.getByTestId("primary-navigation").locator("button").nth(1).click();
   await page.getByTestId("workload-mode-derived").click();
   const datasetTxCount = page.getByLabel("dataset tx count");

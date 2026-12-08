@@ -74,6 +74,15 @@ def read_child(group_id: str, child_id: str) -> dict:
     return _read_json(path)
 
 
+def read_attempt(group_id: str, child_id: str, attempt_number: int) -> dict:
+    if not child_id.startswith("v5child_") or "/" in child_id or "\\" in child_id or attempt_number < 1:
+        raise ValueError("invalid formal child or attempt id")
+    path = group_dir(group_id) / "children" / child_id / f"attempt_{attempt_number}.json"
+    if not path.is_file():
+        raise FileNotFoundError(attempt_number)
+    return _read_json(path)
+
+
 def _atomic_write_json(path: Path, payload: dict) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = path.with_name(f".{path.name}.{uuid4().hex}.tmp")

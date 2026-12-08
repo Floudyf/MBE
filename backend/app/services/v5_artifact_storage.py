@@ -59,6 +59,8 @@ _PRESERVED_SHELL = {
 
 _PRESERVED_NODE_SHELL_NAMES = {
     "node_runtime_status.json",
+    "v6_network_status.json",
+    "v6_network_status.json",
     "node_summary.json",
     "runtime_metrics.json",
     "commit_summary.json",

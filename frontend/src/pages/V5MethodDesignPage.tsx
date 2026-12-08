@@ -2,8 +2,10 @@ import { useEffect, useMemo, useRef, useState } from "react";
 
 import { createV3SavedConfig, fetchV5PluginCatalog, listV3SavedConfigs, validateV5ExperimentSpec, type V3SavedConfig, type V5CompatibilityResult, type V5PluginManifest, type V5PluginSelection } from "../api";
 import { V5_METHOD_PROFILE_SCHEMA_VERSION, buildV5MethodValidationSpec, parseSavedV5Method, v5MethodSelectionsFromCatalog } from "../v5MethodProfile";
+import { getV6Capabilities } from "../v6/api";
+import type { V5FormalMethod } from "../api";
 
-type Props = { onOpenRun: (configId: string) => void; onDirtyChange?: (dirty: boolean) => void; saveRequestToken?: number; onSaveRequestHandled?: (token: number) => void };
+type Props = { onOpenRun: (configId: string) => void; onOpenV6?: (configId: string) => void; onDirtyChange?: (dirty: boolean) => void; saveRequestToken?: number; onSaveRequestHandled?: (token: number) => void; workbench?: boolean };
 type View = "flow" | "category" | "parameters" | "dependencies";
 type ModuleGroup = { id: string; title: string; description: string; tone: string; categories: string[]; support?: boolean };
 
@@ -60,7 +62,11 @@ const categoryResponsibilities: Record<string, string> = {
   observability: "生成日志、追踪和运行证据",
 };
 
-export default function V5MethodDesignPage({ onOpenRun, onDirtyChange, saveRequestToken = 0, onSaveRequestHandled }: Props) {
+function methodDesignSnapshot(name: string, description: string, role: string, selections: V5PluginSelection[]) {
+  return JSON.stringify({ name, description, role, selections: selections.map((item) => [item.category, item.plugin_id]) });
+}
+
+export default function V5MethodDesignPage({ onOpenRun, onOpenV6, onDirtyChange, saveRequestToken = 0, onSaveRequestHandled, workbench = false }: Props) {
   const [catalog, setCatalog] = useState<V5PluginManifest[]>([]);
   const [selections, setSelections] = useState<V5PluginSelection[]>([]);
   const [saved, setSaved] = useState<V3SavedConfig[]>([]);
@@ -77,12 +83,15 @@ export default function V5MethodDesignPage({ onOpenRun, onDirtyChange, saveReque
   const [focusedCategory, setFocusedCategory] = useState("");
   const [showAllCapabilities, setShowAllCapabilities] = useState(false);
   const [showAllSavedMethods, setShowAllSavedMethods] = useState(false);
+  const [builtins, setBuiltins] = useState<V5FormalMethod[]>([]);
+  const [librarySearch, setLibrarySearch] = useState("");
+  const [libraryRole, setLibraryRole] = useState("");
   const revision = useRef(0);
   const lastHandledSaveRequestToken = useRef(0);
-  const initialSnapshot = useRef("");
+  const initialSnapshot = useRef(methodDesignSnapshot("", "", "main", []));
   const snapshot = useMemo(() => JSON.stringify(selections.map((item) => [item.category, item.plugin_id]).sort()), [selections]);
   const validCurrent = Boolean(name.trim() && compatibility?.valid && validatedSnapshot === snapshot);
-  const designSnapshot = useMemo(() => JSON.stringify({ name, description, role, selections: selections.map((item) => [item.category, item.plugin_id]) }), [name, description, role, selections]);
+  const designSnapshot = useMemo(() => methodDesignSnapshot(name, description, role, selections), [name, description, role, selections]);
   const defaultSelections = useMemo(() => v5MethodSelectionsFromCatalog(catalog), [catalog]);
   const currentPlugins = useMemo<ModuleState[]>(() => selections.flatMap((selection) => {
     const plugin = pluginFor(catalog, selection);
@@ -93,7 +102,15 @@ export default function V5MethodDesignPage({ onOpenRun, onDirtyChange, saveReque
   const focused = (focusedCategory ? currentPlugins.find((item) => item.selection.category === focusedCategory) : undefined) ?? currentPlugins.find((item) => item.selection.category === "block_executor") ?? currentPlugins[0];
 
   useEffect(() => { void load(); }, []);
-  useEffect(() => { if (!initialSnapshot.current && selections.length) initialSnapshot.current = designSnapshot; onDirtyChange?.(Boolean(initialSnapshot.current && initialSnapshot.current !== designSnapshot)); }, [designSnapshot, onDirtyChange, selections.length]);
+  useEffect(() => {
+    if (!workbench) return;
+    const controller = new AbortController();
+    void getV6Capabilities(controller.signal).then((result) => setBuiltins(result.methods)).catch((caught) => {
+      if (!controller.signal.aborted) setMessage(`内置方法暂时无法读取。 ${text(caught)}`);
+    });
+    return () => controller.abort();
+  }, [workbench]);
+  useEffect(() => { onDirtyChange?.(initialSnapshot.current !== designSnapshot); }, [designSnapshot, onDirtyChange]);
   useEffect(() => { if (saveRequestToken > 0 && saveRequestToken !== lastHandledSaveRequestToken.current) { lastHandledSaveRequestToken.current = saveRequestToken; onSaveRequestHandled?.(saveRequestToken); void save(true); } }, [saveRequestToken, onSaveRequestHandled]);
 
   async function load() {
@@ -101,6 +118,7 @@ export default function V5MethodDesignPage({ onOpenRun, onDirtyChange, saveReque
     if (catalogResult.status === "fulfilled") {
       setCatalog(catalogResult.value);
       const initial = v5MethodSelectionsFromCatalog(catalogResult.value);
+      initialSnapshot.current = methodDesignSnapshot("", "", "main", initial);
       setSelections(initial);
     } else {
       setError(text(catalogResult.reason));
@@ -149,7 +167,7 @@ export default function V5MethodDesignPage({ onOpenRun, onDirtyChange, saveReque
       onDirtyChange?.(false);
       setMessage(`已保存 ${profile.config_id}。`);
       setError("");
-      if (continueToRun) onOpenRun(profile.config_id);
+      if (continueToRun) (workbench && onOpenV6 ? onOpenV6 : onOpenRun)(profile.config_id);
     } catch (caught) {
       setError(text(caught));
     } finally {
@@ -158,18 +176,54 @@ export default function V5MethodDesignPage({ onOpenRun, onDirtyChange, saveReque
   }
 
   const methods = saved.map((item) => ({ saved: item, method: parseSavedV5Method(item, catalog) })).filter((item): item is { saved: V3SavedConfig; method: NonNullable<ReturnType<typeof parseSavedV5Method>> } => item.method !== null);
+  const methodMatches = (method: V5FormalMethod, title: string, id: string) =>
+    (!libraryRole || (method.role ?? "custom") === libraryRole) && `${title} ${id}`.toLowerCase().includes(librarySearch.trim().toLowerCase());
+
+  function derive(method: V5FormalMethod, title: string, summaryText: string) {
+    if (designSnapshot !== initialSnapshot.current && !window.confirm("用所选方法派生新配置？未保存的当前更改将被替换。")) return;
+    revision.current += 1;
+    setSelections(defaultSelections.map((item) => {
+      const pluginId = method.plugin_overrides[item.category] || item.plugin_id;
+      const plugin = catalog.find((entry) => entry.category === item.category && entry.plugin_id === pluginId);
+      return { ...item, plugin_id: pluginId, config: { ...(plugin?.default_config ?? item.config), ...method.plugin_config_overrides?.[item.category] } };
+    }));
+    setName(title + " 副本");
+    setDescription(summaryText);
+    setRole("custom");
+    setCompatibility(null);
+    setValidatedSnapshot("");
+    setSavedConfigId("");
+    setError("");
+    setMessage("");
+  }
 
   return <section className="v5-method-page" data-testid="v5-method-design-page">
-    <header className="final-card wide v5-method-hero">
-      <div>
+    {(!workbench || error || message) && <header className="final-card wide v5-method-hero">
+      {!workbench && <div>
         <h2>实验方法设计</h2>
         <p>配置论文方法、基线方法和消融方法，并保存为可复用的方法配置。</p>
-      </div>
+      </div>}
       {error && <p className="file-error">{error}</p>}
       {message && <p className="notice">{message}</p>}
-    </header>
+    </header>}
 
-    <div className="v5-method-layout">
+    <div className={workbench ? "v5-method-layout wb-method-layout" : "v5-method-layout"}>
+      {workbench && <aside className="final-card wb-method-library">
+        <h3>方法库</h3>
+        <label><span>搜索方法</span><input type="search" value={librarySearch} onChange={(event) => setLibrarySearch(event.target.value)} /></label>
+        <label><span>方法角色</span><select aria-label="筛选方法角色" value={libraryRole} onChange={(event) => setLibraryRole(event.target.value)}><option value="">全部</option>{[...roles, "compatibility"].map((value) => <option key={value} value={value}>{roleLabels[value] ?? "兼容方法"}</option>)}</select></label>
+        <h4>内置方法</h4>
+        <div className="wb-method-library-list">{builtins.filter((method) => methodMatches(method, method.display_name, method.method_id)).map((method) => <div key={method.method_id} className="wb-option">
+          <strong>{method.display_name}</strong><small>{method.method_id}</small>
+          <button type="button" className="wb-secondary" disabled={busy || !catalog.length} onClick={() => derive(method, method.display_name, "")}>派生方法</button>
+        </div>)}</div>
+        <h4>已保存方法</h4>
+        <div className="wb-method-library-list">{methods.filter(({ saved: profile, method }) => methodMatches(method, profile.name, profile.config_id)).map(({ saved: profile, method }) => <div key={profile.config_id} className="wb-option">
+          <strong>{profile.name}</strong><small>{profile.config_id}</small>
+          <div className="wb-actions"><button type="button" className="wb-secondary" disabled={busy || !catalog.length} onClick={() => derive(method, profile.name, profile.description ?? "")}>派生方法</button>
+            {onOpenV6 && <button type="button" className="wb-secondary" disabled={busy || !catalog.length} onClick={() => onOpenV6(profile.config_id)}>用于实验</button>}</div>
+        </div>)}</div>
+      </aside>}
       <main className="v5-method-workspace">
         <article className="final-card v5-method-basic">
           <div className="section-heading"><div><h3>方法基本信息</h3></div><span className="v5-method-role-pill">{roleLabels[role] ?? role}</span></div>
@@ -214,7 +268,7 @@ export default function V5MethodDesignPage({ onOpenRun, onDirtyChange, saveReque
         onSaveAndRun={() => void save(true)}
       />
     </div>
-    <SavedMethodLibrary methods={methods} defaultSelections={defaultSelections} catalog={catalog} showAll={showAllSavedMethods} onToggleShowAll={() => setShowAllSavedMethods((value) => !value)} onOpenRun={onOpenRun} />
+    <SavedMethodLibrary methods={methods} defaultSelections={defaultSelections} catalog={catalog} showAll={showAllSavedMethods} onToggleShowAll={() => setShowAllSavedMethods((value) => !value)} onOpenRun={onOpenRun} onOpenV6={onOpenV6} />
   </section>;
 }
 
@@ -402,7 +456,7 @@ function MethodSummarySidebar({ name, description, role, summary, compatibility,
   </aside>;
 }
 
-function SavedMethodLibrary({ methods, defaultSelections, catalog, showAll, onToggleShowAll, onOpenRun }: { methods: Array<{ saved: V3SavedConfig; method: NonNullable<ReturnType<typeof parseSavedV5Method>> }>; defaultSelections: V5PluginSelection[]; catalog: V5PluginManifest[]; showAll: boolean; onToggleShowAll: () => void; onOpenRun: (configId: string) => void }) {
+function SavedMethodLibrary({ methods, defaultSelections, catalog, showAll, onToggleShowAll, onOpenRun, onOpenV6 }: { methods: Array<{ saved: V3SavedConfig; method: NonNullable<ReturnType<typeof parseSavedV5Method>> }>; defaultSelections: V5PluginSelection[]; catalog: V5PluginManifest[]; showAll: boolean; onToggleShowAll: () => void; onOpenRun: (configId: string) => void; onOpenV6?: (configId: string) => void }) {
   const visibleMethods = showAll ? methods : methods.slice(0, 5);
   return <article className="final-card v5-saved-method-library" data-testid="v5-saved-method-library">
     <div className="section-heading"><div><h3>已保存的 V5 方法</h3></div>{methods.length > 5 && <button type="button" className="ghost-button" onClick={onToggleShowAll}>{showAll ? "收起" : "查看全部方法"}</button>}</div>
@@ -413,7 +467,10 @@ function SavedMethodLibrary({ methods, defaultSelections, catalog, showAll, onTo
         <code title={saved.config_id}>{saved.config_id}</code>
         <p>{saved.validation_status} · {roleLabels[method.role ?? "custom"] ?? method.role}</p>
         <p>{overrideCount} 个覆盖模块</p>
-        <button type="button" onClick={() => onOpenRun(saved.config_id)} disabled={!catalog.length}>用于运行实验</button>
+        <div className="button-row">
+          <button type="button" onClick={() => onOpenRun(saved.config_id)} disabled={!catalog.length}>用于运行实验</button>
+          {onOpenV6 && <button type="button" onClick={() => onOpenV6(saved.config_id)} disabled={!catalog.length}>用于 V6 实验</button>}
+        </div>
       </article>;
     })}</div> : <p className="muted">历史 V3 方法仍可在高级功能 → V3 Composer（历史兼容）中使用。</p>}
   </article>;

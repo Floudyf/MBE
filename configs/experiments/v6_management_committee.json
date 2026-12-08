@@ -1,0 +1,162 @@
+{
+  "schema_version": "mbe_experiment_v6",
+  "research_object": "management_committee",
+  "experiment": {
+    "execution_backend": "real_cluster",
+    "plan": {
+      "name": "管理委员会固定、部分和全量轮换对照",
+      "suites": [
+        "comparison_experiment"
+      ],
+      "methods": [
+        {
+          "method_id": "hash_block_stm",
+          "display_name": "Stateful Hash + Block-STM Reference",
+          "plugin_overrides": {
+            "routing": "hash_routing_baseline",
+            "execution": "serial_execution_baseline",
+            "scheduler": "fifo_serial_scheduler",
+            "block_executor": "block_stm_block_executor",
+            "commit": "normal_commit"
+          },
+          "plugin_config_overrides": {
+            "block_executor": {
+              "worker_count": 4,
+              "execution_mode": "performance",
+              "oracle_mode": "off",
+              "maximum_incarnations": 0,
+              "incarnation_limit_action": "fail",
+              "scheduler_mode": "priority_heap_v1",
+              "dependency_wait_mode": "suspend_same_incarnation_v1"
+            }
+          },
+          "role": "main"
+        }
+      ],
+      "base_spec": {
+        "execution_backend": "real_cluster",
+        "tx_count": 240,
+        "topology": {
+          "nodes": 8,
+          "shards": 2,
+          "validators_per_shard": 4
+        },
+        "plugin_selections": [
+          {
+            "category": "workload",
+            "plugin_id": "deterministic_signed_synthetic",
+            "config": {"cross_shard_ratio": 0.25, "timeout_every": 0}
+          },
+          {
+            "category": "transaction_admission",
+            "plugin_id": "signature_nonce_admission"
+          },
+          {
+            "category": "txpool",
+            "plugin_id": "fifo_per_node_mempool"
+          },
+          {
+            "category": "sharding",
+            "plugin_id": "deterministic_state_key_sharding"
+          },
+          {
+            "category": "routing",
+            "plugin_id": "hash_routing_baseline"
+          },
+          {
+            "category": "block_producer",
+            "plugin_id": "time_or_count_block_producer"
+          },
+          {
+            "category": "consensus",
+            "plugin_id": "pbft_style_consensus"
+          },
+          {
+            "category": "network",
+            "plugin_id": "localhost_tcp_typed_network"
+          },
+          {
+            "category": "execution",
+            "plugin_id": "serial_execution_baseline"
+          },
+          {
+            "category": "scheduler",
+            "plugin_id": "fifo_serial_scheduler"
+          },
+          {
+            "category": "block_executor",
+            "plugin_id": "serial_block_executor"
+          },
+          {
+            "category": "state_access",
+            "plugin_id": "direct_state_access"
+          },
+          {
+            "category": "state_storage",
+            "plugin_id": "persistent_local_state_store"
+          },
+          {
+            "category": "cross_shard",
+            "plugin_id": "relay_certificate_protocol"
+          },
+          {
+            "category": "commit",
+            "plugin_id": "normal_commit"
+          },
+          {
+            "category": "fault_injection",
+            "plugin_id": "faults_disabled"
+          },
+          {
+            "category": "metrics",
+            "plugin_id": "runtime_core_metrics"
+          },
+          {
+            "category": "observability",
+            "plugin_id": "node_network_consensus_observer"
+          }
+        ],
+        "duration_ms": 10000
+      },
+      "source_label": "script"
+    }
+  },
+  "scenario": {
+    "management": {
+      "candidate_count": 8,
+      "committee_size": 4,
+      "replace_count": 1,
+      "operations": 7
+    },
+    "events": [
+      {
+        "id": "rotate1",
+        "type": "management_rotation",
+        "trigger": {
+          "kind": "management_operations",
+          "value": 2
+        }
+      },
+      {
+        "id": "rotate2",
+        "type": "management_rotation",
+        "trigger": {
+          "kind": "management_operations",
+          "value": 4
+        }
+      }
+    ]
+  },
+  "scan": {
+    "axes": [
+      {
+        "parameter": "management.replace_count",
+        "values": [
+          0,
+          1,
+          4
+        ]
+      }
+    ]
+  }
+}

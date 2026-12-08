@@ -1,23 +1,17 @@
-import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useEffect, useMemo, useRef, useState, type ReactNode, type ComponentProps } from "react";
 
 import {
-  cancelV5FormalRunGroup,
   createV5FormalRunGroup,
-  fetchV5FormalRunGroup,
   fetchV5PluginCatalog,
   fetchV5WorkloadDatasets,
+  listV3SavedConfigs,
   previewV5FormalRun,
-  fetchV5FormalResumeCandidates,
-  resumeSelectedV5FormalChildren,
   previewV5Workload,
   validateV5ExperimentSpec,
   type V5CompatibilityResult,
   type V5ExperimentSpec,
   type V5FormalMethod,
   type V5FormalPreviewResponse,
-  type V5FormalRunGroupDetail,
-  type V5FormalResumeCandidates,
-  type V5FormalResumeMode,
   type V5FormalRunRequest,
   type V5FormalSuite,
   type V5PluginManifest,
@@ -26,17 +20,25 @@ import {
   type V5WorkloadPreview,
   type V5WorkloadSourceSpec,
 } from "../api";
+import FormalRunMonitor, { recentGroupKey } from "../components/v5/FormalRunMonitor";
 import WorkloadPreviewPanel from "../components/v5/WorkloadPreviewPanel";
 import WorkloadSourceEditor, { publishedWorkloadDatasets, canonicalFormalDatasetId, validDatasetCounts, chooseDatasetCount, type WorkloadEditorState } from "../components/v5/WorkloadSourceEditor";
-import { backendLabel, blockerLabel, faultModeLabel, statusLabel, suiteLabel } from "../v5Labels";
+import { blockerLabel, faultModeLabel, suiteLabel } from "../v5Labels";
 import { MT_FROZEN_ABLATION_METHOD_IDS, MT_FROZEN_METHOD_ID_SET, BATCH_SI_ABLATION_METHOD_IDS, METATRACK_ABLATION_METHOD_IDS, BATCH_SI_WORKER_SCALING_METHOD_IDS, FORMAL_METHOD_DEFINITIONS, FORMAL_SUITE_DEFINITIONS, PARALLEL_WORKER_OPTIONS, WORKER_SCALING_OPTIONS, methodDefinition } from "../v5FormalExperimentCatalog";
-import { V5_BUILTIN_METHODS, V5_DEFAULT_METHOD_IDS, applyV5MethodSelections, defaultV5PluginSelections } from "../v5MethodProfile";
+import { V5_BUILTIN_METHODS, V5_DEFAULT_METHOD_IDS, applyV5MethodSelections, defaultV5PluginSelections, parseSavedV5Method } from "../v5MethodProfile";
 import { buildThetaSweepPoints, compactCount, thetaOptionsForDataset, type SkewExperimentPreset } from "../v5SkewExperiment"; // V5_SKEW_MAIN_PRESET_V1
+import ComposerShell, { type ComposerStep } from "../v6/ComposerShell";
+import ComposerTemplates, { checkTemplate } from "../v6/ComposerTemplates";
+import CompiledTopology from "../v6/CompiledTopology";
+import ExperimentControls from "../v6/ExperimentControls";
+import { createV6Experiment, downloadV6Experiment, downloadV6Preview, previewV6Experiment, type ManagementMethodConfiguration, type ManagementSelection, type V6Capabilities, type V6ExperimentPreview, type V6ExperimentRequest, type V6Scenario } from "../v6/api";
+import type { WorkspaceTemplate } from "../v6/workspaceApi";
+import { activeScenarioEvents, buildV6Experiment, defaultExperimentDraft, draftBlocker, legacyResearchObject, readStoredExperimentDraft, scanPointCount, selectManagementMethod, v6DraftKey, type ExperimentDraft } from "../v6/experimentDraft";
 import "../v5UiPolish.css";
 
-const recentGroupKey = "mbe.v5FormalRunGroupId";
 const formalRunDraftKey = "mbe.v5FormalRunDraft.v1";
 const groundhogMethodId = "hash_groundhog";
+const alphaScanParameter = "workload.target_alpha";
 const alphaValues = [0, 0.2, 0.4, 0.6, 0.8, 1, 1.2, 1.4];
 const MAX_FORMAL_CHILD_RUNS = 1024;
 // MTBRIDGE_FROZEN10K_V1: scoped experiment selection, old drafts and IDs untouched.
@@ -77,7 +79,22 @@ function workerScalingTopologyPoints(current: Topology): TopologyPoint[] {
 type WorkloadPoint = { tx_count: number; cross_shard_ratio?: number; timeout_every?: number; target_alpha?: number; target_theta?: number };
 type FaultMode = "disabled" | "delay_only" | "network_drop";
 type FaultPoint = { mode: FaultMode; delay_ms?: number; drop_rate?: number; drop_message_types?: string[] };
-type Props = { onOpenResults?: (groupId: string) => void; onPreferredMethodConsumed?: () => void; onPreferredMethodUnavailable?: (methodId: string) => void; preferredMethodId?: string };
+type V6WorkspaceProps = {
+  initialResearchObject?: string;
+  onResearchObjectChange?: (object: string) => void;
+  initialManagementMethod?: ManagementSelection;
+  projectId?: string;
+  onExit?: () => void;
+  onStorageError?: (error: string) => void;
+  initialStep?: ComposerStep;
+  initialTemplate?: WorkspaceTemplate;
+  initialExperiment?: V6ExperimentRequest;
+  capabilities: V6Capabilities | null;
+  capabilityError: string;
+  onStart: (groupId: string) => void;
+};
+
+type Props = { v6?: V6WorkspaceProps; onOpenResults?: (groupId: string) => void; onPreferredMethodConsumed?: () => void; onPreferredMethodUnavailable?: (methodId: string) => void; preferredMethodId?: string };
 
 const defaultWorkload: WorkloadEditorState = {
   mode: "synthetic",
@@ -115,6 +132,7 @@ type FormalRunDraftV1 = {
   faultPoints: FaultPoint[];
   windowReadyWakeup: boolean;
   homePrefetchFast: boolean;
+  sourcePlan?: V5FormalRunRequest["plan"];
 };
 
 function cloneDefaultWorkload(): WorkloadEditorState {
@@ -180,10 +198,10 @@ function readFaultPoints(value: unknown): FaultPoint[] {
   return out;
 }
 
-function readFormalRunDraft(): FormalRunDraftV1 | null {
+function readFormalRunDraft(storageKey: string, preserveRegisteredMethods = false): FormalRunDraftV1 | null {
   if (typeof window === "undefined") return null;
   try {
-    const raw = window.localStorage.getItem(formalRunDraftKey);
+    const raw = window.localStorage.getItem(storageKey);
     if (!raw) return null;
     const parsed: unknown = JSON.parse(raw);
     if (!isRecord(parsed) || parsed.schema_version !== "mbe_v5_formal_run_draft_v1") return null;
@@ -202,7 +220,7 @@ function readFormalRunDraft(): FormalRunDraftV1 | null {
       : {};
     const mode = ["synthetic", "dataset_original", "dataset_derived"].includes(String(workloadRaw.mode)) ? workloadRaw.mode as WorkloadEditorState["mode"] : defaultWorkload.mode;
     const skewPreset = parsed.skewPreset === "theta_main" ? "theta_main" : "single_theta";
-    return {
+    const draft: FormalRunDraftV1 = {
       schema_version: "mbe_v5_formal_run_draft_v1",
       saved_at: typeof parsed.saved_at === "string" ? parsed.saved_at : "",
       selectedMethods: effectiveRunMethodIdsV1(suite, migratedDiagnosticMethods).length
@@ -242,14 +260,37 @@ function readFormalRunDraft(): FormalRunDraftV1 | null {
       workloadPoints: readWorkloadPoints(parsed.workloadPoints),
       topologyPoints: readTopologyPoints(parsed.topologyPoints),
       faultPoints: readFaultPoints(parsed.faultPoints),
+      sourcePlan: preserveRegisteredMethods && isRecord(parsed.sourcePlan) && isRecord(parsed.sourcePlan.base_spec)
+        && Array.isArray(parsed.sourcePlan.methods) ? parsed.sourcePlan as V5FormalRunRequest["plan"] : undefined,
     };
+    return preserveRegisteredMethods ? { ...draft, selectedMethods: migratedDiagnosticMethods } : draft;
   } catch {
     return null;
   }
 }
 
-export default function V5FormalRunPage({ onOpenResults, onPreferredMethodConsumed, onPreferredMethodUnavailable, preferredMethodId = "" }: Props) {
-  const restoredDraft = useMemo(() => readFormalRunDraft(), []);
+export default function V5FormalRunPage({ onOpenResults, onPreferredMethodConsumed, onPreferredMethodUnavailable, preferredMethodId = "", v6 }: Props) {
+  const projectSuffix = v6?.projectId ? "." + v6.projectId : "";
+  const legacyScenarioKey = v6DraftKey + projectSuffix;
+  const legacyFormalKey = "mbe.v6FormalRunDraft.v1" + projectSuffix;
+  const previousObject = v6 ? legacyResearchObject(v6.projectId) : defaultExperimentDraft.researchObject;
+  const object = v6?.initialResearchObject ?? previousObject;
+  const objectKey = "/" + object;
+  const storageKey = v6 ? legacyFormalKey + objectKey : formalRunDraftKey;
+  const scenarioStorageKey = legacyScenarioKey + objectKey;
+  const restoredDraft = useMemo(() => readFormalRunDraft(storageKey, Boolean(v6))
+    ?? (v6 && object === previousObject ? readFormalRunDraft(legacyFormalKey, true) : null)
+    ?? (v6 && !v6.projectId && object === "transaction_processing" ? readFormalRunDraft(formalRunDraftKey) : null),
+  [storageKey, v6?.projectId, object, previousObject, legacyFormalKey]);
+  const [scenarioDraft, setScenarioDraft] = useState(() => {
+    const draft = v6 ? readStoredExperimentDraft(scenarioStorageKey)
+      ?? (object === previousObject ? readStoredExperimentDraft(legacyScenarioKey) : undefined) : undefined;
+    const restored = { ...(draft ?? defaultExperimentDraft), researchObject: object };
+    return v6?.initialManagementMethod ? selectManagementMethod(restored, v6.initialManagementMethod, v6.capabilities?.default_management_research) : restored;
+  });
+  const [v6Preview, setV6Preview] = useState<{ request: V6ExperimentRequest; response: V6ExperimentPreview } | null>(null);
+  const [savedMethods, setSavedMethods] = useState<V5FormalMethod[]>([]);
+  const [savedMethodError, setSavedMethodError] = useState("");
   const [catalog, setCatalog] = useState<V5PluginManifest[]>([]);
   const [datasets, setDatasets] = useState<V5WorkloadDatasetSummary[]>([]);
   const [selectedMethods, setSelectedMethods] = useState<string[]>(() => restoredDraft?.selectedMethods ?? [...V5_DEFAULT_METHOD_IDS]);
@@ -272,21 +313,34 @@ export default function V5FormalRunPage({ onOpenResults, onPreferredMethodConsum
   const [preview, setPreview] = useState<V5FormalPreviewResponse | null>(null);
   const [previewRequest, setPreviewRequest] = useState<V5FormalRunRequest | null>(null);
   const [methodCompatibility, setMethodCompatibility] = useState<Record<string, V5CompatibilityResult>>({});
-  const [groupDetail, setGroupDetail] = useState<V5FormalRunGroupDetail | null>(null);
-  const [groupId, setGroupId] = useState("");
+  const [groupId, setGroupId] = useState(() => window.localStorage.getItem(recentGroupKey) ?? "");
   const [message, setMessage] = useState("");
   const [error, setError] = useState("");
   const [catalogError, setCatalogError] = useState("");
   const [busy, setBusy] = useState(false);
-  const [cancelBusy, setCancelBusy] = useState(false);
-  const [resumeBusy, setResumeBusy] = useState(false);
-  const [resumeCandidates, setResumeCandidates] = useState<V5FormalResumeCandidates | null>(null);
   const [draftStatus, setDraftStatus] = useState(restoredDraft ? `已恢复上次实验配置${restoredDraft.saved_at ? `（${restoredDraft.saved_at.replace("T", " ").slice(0, 19)}）` : ""}。` : "实验配置会自动保存在本机浏览器。");
-  const pollTimer = useRef<number | null>(null);
+  const [methodQuery, setMethodQuery] = useState("");
+  const [methodView, setMethodView] = useState<"cards" | "table">("cards");
+  const [storageError, setStorageError] = useState("");
+  const storageErrorListener = v6?.onStorageError;
   const formRevision = useRef(0);
   const preferredConsumed = useRef(false);
+  const loadedTemplate = useRef<WorkspaceTemplate>();
+  const loadedExperiment = useRef<V6ExperimentRequest>();
+  const sourcePlan = useRef<V5FormalRunRequest["plan"] | undefined>(restoredDraft?.sourcePlan);
 
-  const methods = useMemo(() => V5_BUILTIN_METHODS, []);
+  const methods = v6 ? Array.from(new Map([
+    ...(sourcePlan.current?.methods ?? []),
+    ...(v6.capabilities?.methods ?? V5_BUILTIN_METHODS),
+    ...savedMethods,
+  ].map((method) => [method.method_id, method])).values()) : V5_BUILTIN_METHODS;
+  const additionalMethods = v6 ? methods.filter(({ method_id }) => !methodDefinition(method_id)) : [];
+  const queryMethod = ({ method_id, display_name }: V5FormalMethod) => {
+    const query = methodQuery.trim().toLocaleLowerCase();
+    const definition = methodDefinition(method_id);
+    return !query || [method_id, display_name, definition?.title, definition?.family, definition?.description]
+      .some((value) => value?.toLocaleLowerCase().includes(query));
+  };
   const seeds = useMemo(() => parseSeeds(workload.seedText), [workload.seedText]);
   const thetaOptions = useMemo(() => thetaOptionsForDataset(datasets, workload.datasetId, workload.variantMode), [datasets, workload.datasetId, workload.variantMode]);
   const thetaMainActive = skewPreset === "theta_main" && workload.mode === "dataset_derived" && thetaOptions.length > 1;
@@ -297,13 +351,20 @@ export default function V5FormalRunPage({ onOpenResults, onPreferredMethodConsum
   }, [catalog]);
   const effectiveSelectedMethodIds = selectedSuite === "ablation_experiment" && selectedMethods.some((item) => item === "metatrack_latest" || item.startsWith("metatrack_ab_"))
     ? [...METATRACK_ABLATION_METHOD_IDS]
-    : effectiveRunMethodIdsV1(selectedSuite, selectedMethods);
+    : [
+      ...effectiveRunMethodIdsV1(selectedSuite, selectedMethods),
+      ...additionalMethods.filter(({ method_id }) => selectedMethods.includes(method_id)).map(({ method_id }) => method_id),
+    ];
   const diagnosticMigratedSelectedMethodIds = Array.from(new Set(effectiveSelectedMethodIds.map((item) => item === "metatrack_diag_parallel" ? "metatrack_diag_ready8" : item === "metatrack_diag_serial" ? "metatrack_diag_dual1" : item).map((item) => ["metatrack_diag_dual1", "metatrack_diag_fifo1", "metatrack_sh_hash", "metatrack_sh_coacc"].includes(item) ? "metatrack_latest" : item)));
   const selectedRaw = methods.filter((method) => diagnosticMigratedSelectedMethodIds.includes(method.method_id));
   const selected = selectedRaw;
   const frozenRuntime = selected.length > 0 && selected.every(({ method_id }) => MT_FROZEN_METHOD_ID_SET.has(method_id));
   const groundhogSelected = diagnosticMigratedSelectedMethodIds.includes(groundhogMethodId);
-  const previewRunnable = Boolean(preview?.rows.length && preview.rows.every((row) => row.runnable && !row.blockers.length));
+  const previewRunnable = Boolean(preview?.rows.length && preview.rows.every((row) => row.runnable && !row.blockers.length) && (!v6 || (v6Preview && !v6Preview.response.blockers.length)));
+  const v6ScanPoints = v6 ? scanPointCount(scenarioDraft, v6.capabilities) : 1;
+  const scansAlpha = scenarioDraft.axes.some(({ parameter }) => parameter === alphaScanParameter);
+  const scenarioBlocker = v6 ? (v6.capabilityError || draftBlocker(scenarioDraft, v6.capabilities, repeats)
+    || (v6.capabilities?.research_objects.find(({ id }) => id === scenarioDraft.researchObject)?.suite_types.includes(selectedSuite) ? null : "此研究对象未开放所选实验类型。")) : null;
   const previewBlockers = useMemo(() => preview?.rows.flatMap((row) => row.blockers.map((blocker) => `${row.method.display_name}: ${blockerLabel(blocker)}`)) ?? [], [preview]);
   const workloadRunnable = Boolean(workloadPreview && !workloadPreviewDirty && !workloadPreview.blockers.length && !workloadPreviewError);
   const resources = estimateFormalResources(selectedSuite, selected.length, seeds.length, repeats, topology, workload.txCount, workloadPoints, topologyPoints, faultPoints);
@@ -333,38 +394,97 @@ export default function V5FormalRunPage({ onOpenResults, onPreferredMethodConsum
     workloadRunnable,
     workerCount,
   });
-  const startBlocker = configurationBlocker
+  const startBlocker = scenarioBlocker ?? configurationBlocker
     ?? (!preview || !previewRequest ? "请先生成正式实验矩阵预览。" : null)
-    ?? (!previewRunnable ? (previewBlockers.join("；") || "正式实验矩阵包含不可运行项。") : null)
+    ?? (!previewRunnable ? (v6Preview?.response.blockers.join("；") || previewBlockers.join("；") || "正式实验矩阵包含不可运行项。") : null)
     ?? (workloadPreviewDirty ? "配置已经变化，请重新生成 workload preview 和正式矩阵。" : null);
 
-  useEffect(() => { void loadCatalog(); const stored = window.localStorage.getItem(recentGroupKey); if (stored) void queryGroup(stored, true); return stopPolling; }, []);
+  useEffect(() => { void loadCatalog(); }, []);
   useEffect(() => { if (datasets.length && !workload.datasetId) setWorkload((current) => ({ ...current, datasetId: datasets[0].dataset_id })); }, [datasets.length, workload.datasetId]);
-  useEffect(() => { if (groupId && groupDetail && !terminal(groupDetail.group.status)) schedulePolling(groupId); else stopPolling(); return stopPolling; }, [groupId, groupDetail?.group.status]);
   useEffect(() => {
-    const timer = window.setTimeout(() => {
-      const draft: FormalRunDraftV1 = {
-        schema_version: "mbe_v5_formal_run_draft_v1",
-        saved_at: new Date().toISOString(),
-        selectedMethods, selectedSuite, workerCount, topology, blockProduction, workload, skewPreset, repeats, workloadPoints, topologyPoints, faultPoints, windowReadyWakeup, homePrefetchFast,
-      };
-      window.localStorage.setItem(formalRunDraftKey, JSON.stringify(draft));
-      setDraftStatus("当前实验配置已自动保存。");
-    }, 150);
-    return () => window.clearTimeout(timer);
-  }, [selectedMethods, selectedSuite, workerCount, topology, blockProduction, workload, skewPreset, repeats, workloadPoints, topologyPoints, faultPoints, windowReadyWakeup, homePrefetchFast]);
+    const draft: FormalRunDraftV1 = {
+      schema_version: "mbe_v5_formal_run_draft_v1",
+      saved_at: new Date().toISOString(),
+      selectedMethods, selectedSuite, workerCount, topology, blockProduction, workload, skewPreset, repeats, workloadPoints, topologyPoints, faultPoints, windowReadyWakeup, homePrefetchFast,
+      sourcePlan: v6 ? sourcePlan.current : undefined,
+    };
+    try {
+      window.localStorage.setItem(storageKey, JSON.stringify(draft));
+      if (v6) window.localStorage.setItem(scenarioStorageKey, JSON.stringify(scenarioDraft));
+      setStorageError("");
+      setDraftStatus("当前实验配置已自动保存在本机。");
+    } catch {
+      setStorageError("浏览器未能保存当前草稿。离开前可另存或导出配置。");
+    }
+  }, [selectedMethods, selectedSuite, workerCount, topology, blockProduction, workload, skewPreset, repeats, workloadPoints, topologyPoints, faultPoints, windowReadyWakeup, homePrefetchFast, storageKey, scenarioStorageKey, scenarioDraft]);
+  useEffect(() => {
+    if (!storageError || !v6) return;
+    const warn = (event: BeforeUnloadEvent) => { event.preventDefault(); event.returnValue = ""; };
+    window.addEventListener("beforeunload", warn);
+    return () => window.removeEventListener("beforeunload", warn);
+  }, [storageError, Boolean(v6)]);
+  useEffect(() => {
+    storageErrorListener?.(storageError);
+  }, [storageErrorListener, storageError]);
+  useEffect(() => () => storageErrorListener?.(""), [storageErrorListener]);
+  useEffect(() => {
+    const template = v6?.initialTemplate;
+    if (!template || !catalogReady || loadedTemplate.current === template || (template.kind === "management_method" && !v6?.capabilities)) return;
+    loadedTemplate.current = template;
+    const revision = formRevision.current;
+    void (async () => {
+      try {
+        if (template.kind !== "draft" && template.kind !== "management_method") {
+          const context = buildComposerRequest();
+          if (!context) throw new Error("请先为实验选择方法和负载，再载入模板。");
+          await checkTemplate(template, context);
+        }
+        if (revision !== formRevision.current) throw new Error("实验条件已改变，请从编排页面重新载入模板。");
+        restoreTemplate(template);
+      } catch (caught) {
+        setError(errorMessage(caught));
+      }
+    })();
+  }, [catalogReady, v6?.initialTemplate, v6?.capabilities]);
+  useEffect(() => {
+    const experiment = v6?.initialExperiment;
+    if (!experiment || !catalogReady || loadedExperiment.current === experiment) return;
+    loadedExperiment.current = experiment;
+    try {
+      restoreDraftRequest(experiment);
+    } catch (caught) {
+      setError(errorMessage(caught));
+    }
+  }, [catalogReady, v6?.initialExperiment]);
 
   async function loadCatalog() {
     setBusy(true);
     try {
-      const [pluginResponse, datasetResponse] = await Promise.all([fetchV5PluginCatalog("real_cluster"), fetchV5WorkloadDatasets()]);
+      const [pluginResponse, datasetResponse, profiles] = await Promise.all([
+        fetchV5PluginCatalog("real_cluster"),
+        fetchV5WorkloadDatasets(),
+        v6 ? listV3SavedConfigs("method").catch((caught) => {
+          setSavedMethodError(errorMessage(caught));
+          return [];
+        }) : [],
+      ]);
+      const availableSaved = profiles.flatMap((profile) => {
+        const method = parseSavedV5Method(profile, pluginResponse);
+        return method ? [method] : [];
+      });
+      setSavedMethods(availableSaved);
       setCatalog(pluginResponse);
       setDatasets(datasetResponse);
       // MBE_MV_UIFIX_V1 repair saved drafts whose old or wrong-tab datasets
       // are now hidden, without changing source facts or method selection.
       setWorkload((current) => {
         if (current.mode === "synthetic") return current;
-        const visible = publishedWorkloadDatasets(datasetResponse, current.mode).filter((item) => item.selectable);
+        // Keep the dataset and count in an existing V6 draft even when the source becomes unavailable.
+        if (v6 && current.datasetId) return current;
+        const registeredDatasets = v6
+          ? publishedWorkloadDatasets(datasetResponse, current.mode, true)
+          : publishedWorkloadDatasets(datasetResponse, current.mode);
+        const visible = registeredDatasets.filter((item) => item.selectable);
         const mappedId = canonicalFormalDatasetId(current.datasetId); // MBE_FW_PICKERFIX_V1_PAGE
         if (mappedId === current.datasetId && visible.some((item) => item.dataset_id === mappedId)) {
           const active = visible.find((item) => item.dataset_id === mappedId)!;
@@ -389,19 +509,24 @@ export default function V5FormalRunPage({ onOpenResults, onPreferredMethodConsum
       });
       const categories = new Set(pluginResponse.map((item) => item.category));
       setCatalogError(pluginResponse.length > 0 && defaultV5PluginSelections(pluginResponse).length === categories.size ? "" : "真实集群插件目录不完整。");
-      const available = V5_BUILTIN_METHODS.map((item) => item.method_id);
+      const available = [...V5_BUILTIN_METHODS, ...availableSaved].map((item) => item.method_id);
       // MBE_METATRACK_UI_RETIRE_V1: old external selections also resolve to Full.
       const preferredMethodResolved = ["metatrack_sh_hash", "metatrack_sh_coacc"].includes(preferredMethodId) ? "metatrack_latest" : preferredMethodId;
-      if (preferredMethodResolved && available.includes(preferredMethodResolved)) { setSelectedMethods([preferredMethodResolved]); preferredConsumed.current = true; onPreferredMethodConsumed?.(); }
-      else {
+      if (preferredMethodResolved && available.includes(preferredMethodResolved)) {
+        setSelectedMethods([preferredMethodResolved]);
+        if (v6) setSelectedSuite("main_experiment");
+        preferredConsumed.current = true;
+        onPreferredMethodConsumed?.();
+      }
+      else if (!v6) {
         setSelectedMethods((current) => {
           const filtered = effectiveRunMethodIdsV1(selectedSuite,
             Array.from(new Set(current.map((methodId) => ["metatrack_sh_hash", "metatrack_sh_coacc"].includes(methodId) ? "metatrack_latest" : methodId))))
             .filter((methodId) => available.includes(methodId));
           return filtered.length ? filtered : V5_DEFAULT_METHOD_IDS.filter((methodId) => available.includes(methodId));
         });
-        if (preferredMethodId && !preferredConsumed.current) { preferredConsumed.current = true; onPreferredMethodUnavailable?.(preferredMethodId); }
       }
+      if (preferredMethodId && !preferredConsumed.current) { preferredConsumed.current = true; onPreferredMethodUnavailable?.(preferredMethodId); }
     } catch (caught) {
       setCatalogError(errorMessage(caught));
       setSelectedMethods((current) => current.length ? current : [...V5_DEFAULT_METHOD_IDS]);
@@ -411,7 +536,8 @@ export default function V5FormalRunPage({ onOpenResults, onPreferredMethodConsum
   }
 
   function resetFormalRunDraft() {
-    window.localStorage.removeItem(formalRunDraftKey);
+    sourcePlan.current = undefined;
+    if (v6) setScenarioDraft(defaultExperimentDraft);
     setSelectedMethods([...V5_DEFAULT_METHOD_IDS]);
     setSelectedSuite("comparison_experiment");
     setWorkerCount(4);
@@ -431,11 +557,12 @@ export default function V5FormalRunPage({ onOpenResults, onPreferredMethodConsum
     setError("");
   }
 
-  function invalidateAll() {
+  function invalidateAll(workloadChanged = true) {
+    setV6Preview(null);
     formRevision.current += 1;
     setPreviewStatus("");
     if (previewStatus) setBusy(false); // old preview response is revision-guarded
-    setWorkloadPreviewDirty(true);
+    if (workloadChanged) setWorkloadPreviewDirty(true);
     setPreview(null);
     setPreviewRequest(null);
     setMethodCompatibility({});
@@ -477,6 +604,7 @@ export default function V5FormalRunPage({ onOpenResults, onPreferredMethodConsum
   }
 
   function selectSuite(suite: V5FormalSuite) {
+    if (v6 && suite === selectedSuite) return;
     if (suite !== "workload_sensitivity" && skewPreset === "theta_main") setSkewPreset("single_theta");
     setSelectedSuite(suite);
     if (suite === "workload_sensitivity" && workloadPoints.length < 2) {
@@ -527,8 +655,10 @@ export default function V5FormalRunPage({ onOpenResults, onPreferredMethodConsum
         const next = toggle(methodId, current);
         return next.includes(fullMethodId) ? next : [fullMethodId, ...next];
       });
+    } else if (v6) {
+      setSelectedMethods((current) => toggle(methodId, current));
     } else {
-      setSelectedMethods((current) => toggle(methodId, effectiveRunMethodIdsV1(selectedSuite, current)));
+      setSelectedMethods((current) => toggle(methodId, [...effectiveRunMethodIdsV1(selectedSuite, current), ...current.filter((id) => additionalMethods.some(({ method_id }) => method_id === id))]));
     }
     invalidateAll();
   }
@@ -552,7 +682,8 @@ export default function V5FormalRunPage({ onOpenResults, onPreferredMethodConsum
     const frozenOriginal = frozenRuntime && workload.mode === "dataset_original";
     const definition = frozenOriginal
       ? definitions.find((item) => item.variant_mode === "original_window")
-      : definitions.find((item) => item.variant_mode === workload.variantMode) ?? definitions.find((item) => (item.kind ?? "original") === expectedKind);
+      : definitions.find((item) => item.variant_mode === workload.variantMode)
+        ?? (v6 && workload.variantMode ? undefined : definitions.find((item) => (item.kind ?? "original") === expectedKind));
     if (!definition) return null;
     const variantParameters = frozenOriginal ? {} : { ...workload.variantParameters };
     const targetAlpha = typeof variantParameters.target_alpha === "number" ? variantParameters.target_alpha : undefined;
@@ -636,24 +767,130 @@ export default function V5FormalRunPage({ onOpenResults, onPreferredMethodConsum
   function buildRequest(): V5FormalRunRequest | null {
     const source = currentWorkloadSource();
     if (!source) return null;
+    const previous = sourcePlan.current;
+    const defaults = previous?.base_spec ?? {
+      name: "v5_formal_real_cluster", duration_ms: 3_600_000, fault_policy: { mode: "disabled" }, requested_metrics: [],
+    };
+    const workloadSelections = patchWorkloadSelections(
+      previous?.base_spec.plugin_selections ?? defaultV5PluginSelections(catalog), source,
+    );
+    const restoredProduction = previous && readBlockProduction(previous.base_spec.plugin_selections);
+    const keepImplicitSyntheticSource = Boolean(previous && previous.base_spec.workload_source == null
+      && source.source_type === "synthetic" && source.replay_mode === "max_throughput");
+    const keepRestoredProducer = restoredProduction?.block_size === blockProduction.block_size
+      && restoredProduction.block_interval_ms === blockProduction.block_interval_ms;
     const base_spec: V5ExperimentSpec = {
-      name: "v5_formal_real_cluster",
+      ...defaults,
       execution_backend: "real_cluster",
-      plugin_selections: patchBlockProducerSelections(
-        patchWorkloadSelections(defaultV5PluginSelections(catalog), source),
-        blockProduction,
-      ),
+      plugin_selections: keepRestoredProducer ? workloadSelections : patchBlockProducerSelections(workloadSelections, blockProduction),
       topology,
       tx_count: source.requested_tx_count,
-      seed: source.seed,
-      workload_source: source,
-      duration_ms: 3_600_000,
-      fault_policy: { mode: "disabled" },
-      requested_metrics: [],
+      seed: keepImplicitSyntheticSource ? previous?.base_spec.seed ?? source.seed : source.seed,
+      workload_source: keepImplicitSyntheticSource ? previous?.base_spec.workload_source : source,
     };
     const e2e = new URLSearchParams(window.location.search).get("e2e") === "1";
     const metatwine_runtime = frozenRuntime ? { window_ready_wakeup: windowReadyWakeup, home_prefetch_fast: homePrefetchFast } : undefined;
-    return { execution_backend: "real_cluster", plan: { name: "v5_formal_real_cluster", base_spec, suites: [selectedSuite], methods: selected, seeds, repeats, worker_count: workerCount, workload_points: cleanWorkloadPoints(workloadPoints), topology_points: topologyPoints, fault_points: faultPoints, source_label: e2e ? "e2e" : "user", tags: e2e ? ["e2e"] : [], metatwine_runtime } };
+    return { execution_backend: "real_cluster", plan: {
+      ...previous, name: previous?.name ?? "v5_formal_real_cluster",
+      source_label: previous?.source_label ?? (e2e ? "e2e" : "user"), tags: previous?.tags ?? (e2e ? ["e2e"] : []),
+      base_spec, suites: [selectedSuite], methods: selected, seeds, repeats, worker_count: workerCount,
+      workload_points: cleanWorkloadPoints(workloadPoints), topology_points: topologyPoints, fault_points: faultPoints, metatwine_runtime,
+    } };
+  }
+
+  function buildComposerRequest(): V6ExperimentRequest | null {
+    if (!v6 || !catalogReady || !selected.length || (scenarioDraft.axes.length > 0 && !v6ScanPoints)) return null;
+    const request = buildRequest();
+    return request ? buildV6Experiment(request, scenarioDraft, v6.capabilities, v6.projectId) : null;
+  }
+
+  function restoreTemplate(template: WorkspaceTemplate) {
+    if (template.kind === "topology") {
+      update(() => setTopology(template.payload as Topology));
+      return;
+    }
+    if (template.kind === "scenario") {
+      const scenario = template.payload as V6Scenario;
+      if ((scenario.management || scenario.events.some(({ type }) => type === "management_rotation")) && scenarioDraft.researchObject !== "management_committee") {
+        throw new Error("请切换为管理委员会研究，再载入带管理域的场景。");
+      }
+      updateScenario({ ...scenarioDraft, scenario: { events: scenario.events, management: scenario.management ?? defaultExperimentDraft.scenario.management } });
+      return;
+    }
+    if (template.kind === "management_method") {
+      const method = template.payload.method as ManagementMethodConfiguration | undefined;
+      const policy = typeof template.payload.member_selection_policy === "string" ? template.payload.member_selection_policy : undefined;
+      let selection: ManagementSelection;
+      if (method && v6?.capabilities?.management_methods?.some(({ id }) => id === method.id)) selection = { method };
+      else if (policy && v6?.capabilities?.management_policies?.some(({ id }) => id === policy)) selection = { policy };
+      else throw new Error("当前后端没有注册模板中的管理方法。");
+      updateScenario(selectManagementMethod({ ...scenarioDraft, researchObject: "management_committee" }, selection, v6?.capabilities?.default_management_research));
+      return;
+    }
+    restoreDraftRequest(template.payload as V6ExperimentRequest);
+  }
+
+  function restoreDraftRequest(payload: V6ExperimentRequest) {
+    const plan = payload.experiment?.plan;
+    if (payload.schema_version !== "mbe_experiment_v6" || !plan?.base_spec || plan.suites.length !== 1 || payload.experiment.execution_backend !== "real_cluster") {
+      throw new Error("实验编排支持载入单一实验类型的 V6 真实集群草稿。");
+    }
+    const base = plan.base_spec;
+    const source = base.workload_source;
+    const dataset = datasets.find(({ dataset_id }) => dataset_id === source?.dataset_id);
+    const variant = dataset?.variant_definitions?.find(({ variant_mode }) => variant_mode === source?.variant_mode);
+    if (source?.source_type === "dataset" && !variant) throw new Error("草稿所用数据集或负载变体当前不可用，无法恢复。");
+    const workloadConfig = base.plugin_selections.find(({ category }) => category === "workload")?.config;
+    const timeoutEvery = finiteNumber(workloadConfig?.timeout_every, 0);
+    sourcePlan.current = plan;
+    setSelectedSuite(plan.suites[0]);
+    setSelectedMethods(plan.methods.map(({ method_id }) => method_id));
+    setWorkerCount(plan.worker_count ?? 4);
+    setTopology(base.topology);
+    setRepeats(plan.repeats);
+    setBlockProduction(readBlockProduction(base.plugin_selections));
+    setWorkload({
+      ...cloneDefaultWorkload(),
+      mode: source?.source_type !== "dataset" ? "synthetic" : variant?.kind === "derived" ? "dataset_derived" : "dataset_original",
+      datasetId: dataset?.dataset_id ?? datasets[0]?.dataset_id ?? "",
+      variantMode: source?.variant_mode ?? "",
+      variantParameters: source?.variant_parameters ?? {},
+      txCount: source?.requested_tx_count ?? base.tx_count,
+      useFullDataset: Boolean(source?.use_full_dataset),
+      seedText: plan.seeds.join(","),
+      replayMode: source?.replay_mode ?? "max_throughput",
+      targetSubmissionTPS: source?.target_submission_tps ?? defaultWorkload.targetSubmissionTPS,
+      targetAlpha: source?.target_alpha ?? defaultWorkload.targetAlpha,
+      skewAxis: source?.skew_axis ?? defaultWorkload.skewAxis,
+      crossShardRatio: finiteNumber(workloadConfig?.cross_shard_ratio, 0),
+      timeoutEvery,
+      timeoutEnabled: timeoutEvery > 0,
+    });
+    setWorkloadPoints(readWorkloadPoints(plan.workload_points));
+    setTopologyPoints(readTopologyPoints(plan.topology_points));
+    setFaultPoints(readFaultPoints(plan.fault_points));
+    setSkewPreset("single_theta");
+    setWindowReadyWakeup(plan.metatwine_runtime?.window_ready_wakeup ?? false);
+    setHomePrefetchFast(plan.metatwine_runtime?.home_prefetch_fast ?? false);
+    setScenarioDraft({
+      name: plan.name,
+      researchObject: payload.research_object,
+      scenario: { events: payload.scenario?.events ?? [], management: payload.scenario?.management ?? defaultExperimentDraft.scenario.management },
+      scanMode: payload.scan?.mode ?? "cartesian",
+      scanOrder: payload.scan?.order ?? "sequential",
+      axes: payload.scan?.axes.map(({ parameter, values }) => ({ parameter, text: values.join(", ") })) ?? [],
+    });
+    invalidateAll();
+    setError("");
+  }
+
+  function workloadPreviewInput(source: V5WorkloadSourceSpec): V5WorkloadSourceSpec {
+    const policy = v6?.capabilities?.scan_parameters.find(({ id }) => id === alphaScanParameter)?.base_window_policy;
+    if (policy && scansAlpha && source.source_type === "dataset" && source.selection_mode === "contiguous_window"
+      && ["contract_zipf", "key_zipf"].includes(source.variant_mode ?? "")) {
+      return { ...source, variant_parameters: { ...source.variant_parameters, base_window_policy: policy } };
+    }
+    return source;
   }
 
   async function previewWorkload() {
@@ -663,11 +900,12 @@ export default function V5FormalRunPage({ onOpenResults, onPreferredMethodConsum
     if (!source) { setWorkloadPreviewError("workload_source 无法构造，请检查数据集可用性和 seed。"); return; }
     setBusy(true);
     try {
-      const response = await previewV5Workload(source);
+      const response = await previewV5Workload(workloadPreviewInput(source));
       if (revision !== formRevision.current) return;
       setWorkloadPreview(response);
       setWorkloadPreviewError("");
       setWorkloadPreviewDirty(Boolean(response.blockers.length));
+      setV6Preview(null);
       setPreview(null);
       setPreviewRequest(null);
     } catch (caught) {
@@ -680,7 +918,13 @@ export default function V5FormalRunPage({ onOpenResults, onPreferredMethodConsum
     }
   }
 
+  function updateScenario(draft: ExperimentDraft) {
+    setScenarioDraft(draft);
+    invalidateAll(scansAlpha !== draft.axes.some(({ parameter }) => parameter === alphaScanParameter));
+  }
+
   async function previewMatrix() {
+    if (scenarioBlocker) { setError(scenarioBlocker); return; }
     const revision = formRevision.current; // MBE_FW_PICKERFIX_V1_MATRIX_RACE
     setPreviewStatus("正在预检负载和实验矩阵；大型数据集可能耗时较长。");
     const request = buildRequest();
@@ -689,7 +933,7 @@ export default function V5FormalRunPage({ onOpenResults, onPreferredMethodConsum
     if (source && (!workloadPreview || workloadPreviewDirty || workloadPreviewError)) {
       setBusy(true);
       try {
-        const nextPreview = await previewV5Workload(source);
+        const nextPreview = await previewV5Workload(workloadPreviewInput(source));
         if (revision !== formRevision.current) return;
         setWorkloadPreview(nextPreview);
         setWorkloadPreviewError("");
@@ -702,21 +946,26 @@ export default function V5FormalRunPage({ onOpenResults, onPreferredMethodConsum
         setWorkloadPreviewDirty(true);
         localWorkloadRunnable = false;
       } finally {
-        setBusy(false);
+        if (revision === formRevision.current) setBusy(false);
       }
     }
     const form = formError({ catalogReady, selected, selectedSuite, topology, blockProduction, source, seeds, repeats, workloadPoints, topologyPoints, faultPoints, estimatedChildren: resources.children, workloadRunnable: localWorkloadRunnable, workerCount });
-    if (!request || form) { setError(form ?? "无法构造 Formal RunGroup 请求。"); return; }
+    if (!request || form) { setError(form ?? "无法构造 Formal RunGroup 请求。"); setPreviewStatus(""); return; }
     setBusy(true);
     try {
-      const compatibility = Object.fromEntries(await Promise.all(selected.map(async (method) => {
-        const spec = methodSpec(method, request.plan.base_spec.workload_source ?? currentWorkloadSource()!);
-        return [method.method_id, await validateV5ExperimentSpec(spec)] as const;
-      })));
+      if (!v6) {
+        const compatibility = Object.fromEntries(await Promise.all(selected.map(async (method) => {
+          const spec = methodSpec(method, request.plan.base_spec.workload_source ?? currentWorkloadSource()!);
+          return [method.method_id, await validateV5ExperimentSpec(spec)] as const;
+        })));
+        if (revision !== formRevision.current) return;
+        setMethodCompatibility(compatibility);
+      }
+      const v6Request = v6 ? buildV6Experiment(request, scenarioDraft, v6.capabilities, v6.projectId) : null;
+      const v6Response = v6Request ? await previewV6Experiment(v6Request) : null;
+      const response = v6Response ?? await previewV5FormalRun(request);
       if (revision !== formRevision.current) return;
-      setMethodCompatibility(compatibility);
-      const response = await previewV5FormalRun(request);
-      if (revision !== formRevision.current) return;
+      setV6Preview(v6Request && v6Response ? { request: v6Request, response: v6Response } : null);
       setPreview(response);
       setPreviewRequest(request);
       setError("");
@@ -731,7 +980,7 @@ export default function V5FormalRunPage({ onOpenResults, onPreferredMethodConsum
   }
 
   async function startGroup() {
-    if (!previewRequest || !previewRunnable || workloadPreviewDirty) { setError("配置已变化，请重新预览。"); return; }
+    if (!previewRequest || !previewRunnable || workloadPreviewDirty || scenarioBlocker) { setError("配置已变化，请重新预览。"); return; }
     // MBE_MT_METHODSEL_V1: never launch a frozen preview with extra/hidden methods.
     const planIds = previewRequest.plan.methods.map((method) => method.method_id);
     const currentIds = selected.map((method) => method.method_id);
@@ -741,90 +990,22 @@ export default function V5FormalRunPage({ onOpenResults, onPreferredMethodConsum
     }
     setBusy(true);
     try {
-      const group = await createV5FormalRunGroup(previewRequest);
+      const group = v6Preview
+        ? await createV6Experiment(v6Preview.request, v6Preview.response.preview_digest)
+        : await createV5FormalRunGroup(previewRequest);
       setGroupId(group.run_group_id);
       window.localStorage.setItem(recentGroupKey, group.run_group_id);
+      v6?.onStart(group.run_group_id);
       setMessage(`RunGroup 已启动：${group.run_group_id}`);
-      schedulePolling(group.run_group_id);
-      try {
-        const detail = await fetchV5FormalRunGroup(group.run_group_id);
-        setGroupDetail(detail);
-      } catch {
-        setGroupDetail(null);
-      }
-      schedulePolling(group.run_group_id);
       setError("");
     } catch (caught) { setError(errorMessage(caught)); } finally { setBusy(false); }
   }
 
-  async function cancelGroup() {
-    if (!groupId || !groupDetail || terminal(groupDetail.group.status) || groupDetail.group.status === "cancelling") return;
-    setCancelBusy(true);
-    try {
-      const summary = await cancelV5FormalRunGroup(groupId);
-      setMessage(`已请求强制停止 RunGroup：${groupId}（${summary.status}）`);
-      setError("");
-      await queryGroup(groupId, true);
-      schedulePolling(groupId);
-    } catch (caught) {
-      setError(errorMessage(caught));
-    } finally {
-      setCancelBusy(false);
-    }
-  }
-
-  async function openResumeSelection() {
-    if (!groupId || !groupDetail) return;
-    setResumeBusy(true);
-    try {
-      const response = await fetchV5FormalResumeCandidates(groupId);
-      setResumeCandidates(response);
-      setMessage(response.candidate_count
-        ? `可选择继续 ${response.resume_unfinished_count} 个未启动/中断子实验；可选择重试 ${response.retry_failed_count} 个失败/超时子实验。`
-        : "当前 RunGroup 没有可继续或可重试的子实验。");
-      setError("");
-    } catch (caught) {
-      setError(errorMessage(caught));
-    } finally {
-      setResumeBusy(false);
-    }
-  }
-
-  async function startSelectedResume(mode: V5FormalResumeMode, childRunIds: string[]) {
-    if (!groupId || !childRunIds.length) return;
-    setResumeBusy(true);
-    try {
-      const summary = await resumeSelectedV5FormalChildren(groupId, mode, childRunIds);
-      setMessage(`已启动选中的 ${childRunIds.length} 个子实验：${summary.run_group_id}`);
-      setResumeCandidates(null);
-      setError("");
-      await queryGroup(groupId, true);
-      schedulePolling(groupId);
-    } catch (caught) {
-      setError(errorMessage(caught));
-    } finally {
-      setResumeBusy(false);
-    }
-  }
-
-  async function queryGroup(id = groupId, silent = false) {
-    if (!id) return;
-    try {
-      const detail = await fetchV5FormalRunGroup(id);
-      setGroupDetail(detail);
-      setGroupId(id);
-      if (!silent) setMessage(`已刷新 RunGroup：${id}`);
-      if (!terminal(detail.group.status)) schedulePolling(id);
-    } catch (caught) { if (!silent) setError(errorMessage(caught)); }
-  }
-  function schedulePolling(id: string) { stopPolling(); pollTimer.current = window.setTimeout(() => { void queryGroup(id, true); }, 1500); }
-  function stopPolling() { if (pollTimer.current !== null) { window.clearTimeout(pollTimer.current); pollTimer.current = null; } }
-
-  return <section className="page-grid v5-formal-run-page" data-testid="v5-formal-run-page">
+  const legacyOverview = <>
     <article className="overview-hero wide">
-      <p className="eyebrow">V5 Formal RunGroup</p>
-      <h2>运行正式实验</h2>
-      <p>负载来源进入 immutable Child ExperimentSpec。数据集 preview 和 Formal Matrix preview 都必须随配置变化重新生成。</p>
+      <p className="eyebrow">{v6 ? "MBE V6" : "V5 Formal RunGroup"}</p>
+      <h2>{v6 ? "编排正式实验" : "运行正式实验"}</h2>
+      <p>{v6 ? "选择研究对象并定义对照条件。预检通过后，运行中心会跟踪各子实验的执行和证据。" : "负载来源进入 immutable Child ExperimentSpec。数据集 preview 和 Formal Matrix preview 都必须随配置变化重新生成。"}</p>
       <div className="button-row">
         <span className="muted" data-testid="v5-run-draft-status">{draftStatus}</span>
         <button type="button" className="ghost-button" data-testid="v5-reset-run-draft" onClick={resetFormalRunDraft}>恢复系统默认配置</button>
@@ -834,9 +1015,11 @@ export default function V5FormalRunPage({ onOpenResults, onPreferredMethodConsum
       {error && <p className="file-error">{error}</p>}
       <CurrentMethods suite={selectedSuite} methods={selected} preferredMethodId={preferredMethodId} workerCount={workerCount} childCount={resources.children} />
     </article>
+  </>;
 
+  const suiteSelection = <>
     <article className="final-card wide">
-      <h3>① 选择实验类型</h3>
+      <h3>{v6 ? "实验类型" : "① 选择实验类型"}</h3>
       <div className="formal-suite-grid">{FORMAL_SUITE_DEFINITIONS.map((suite) => {
         const checked = selectedSuite === suite.id;
         return <button type="button" key={suite.id} data-testid={`v5-suite-${suite.id}`} aria-pressed={checked} className={`experiment-choice-card ${checked ? "selected" : ""}`} onClick={() => selectSuite(suite.id)}>
@@ -845,9 +1028,21 @@ export default function V5FormalRunPage({ onOpenResults, onPreferredMethodConsum
         </button>;
       })}</div>
     </article>
+  </>;
 
+  const methodSelection = <>
     <article className="final-card wide">
-      <div className="section-heading"><div><h3>② 选择实验对象</h3><p className="muted">{FORMAL_SUITE_DEFINITIONS.find((item) => item.id === selectedSuite)?.description}</p></div></div>
+      <div className="section-heading"><div><h3>{v6 ? "系统方案与实验方法" : "② 选择实验对象"}</h3><p className="muted">{FORMAL_SUITE_DEFINITIONS.find((item) => item.id === selectedSuite)?.description}</p></div></div>
+      {v6 && <div className="mbe-composer-toolbar">
+        <label><span>实验类型</span><select value={selectedSuite} onChange={(event) => selectSuite(event.target.value as V5FormalSuite)}>
+          {FORMAL_SUITE_DEFINITIONS.map((suite) => <option key={suite.id} value={suite.id}>{suite.title}</option>)}
+        </select></label>
+        <label><span>搜索方法</span><input type="search" value={methodQuery} placeholder="名称、方法 ID 或机制" onChange={(event) => setMethodQuery(event.target.value)} /></label>
+        <div className="button-row" role="group" aria-label="方法显示方式">
+          <button type="button" className="ghost-button" aria-pressed={methodView === "cards"} onClick={() => setMethodView("cards")}>分组卡片</button>
+          <button type="button" className="ghost-button" aria-pressed={methodView === "table"} onClick={() => setMethodView("table")}>兼容方法目录</button>
+        </div>
+      </div>}
       {/* MBE_MT_LANE_UI_SINGLE_V4: single-method controls, NEVER select all three together. */}
       <div className="final-card" data-testid="v5-lane-final-panel">
         <div className="section-heading"><div><h4>双轨终轮 · 三组独立实验</h4><p className="muted">仅选择一个方法；上一组运行完成并退出后，才能启动下一组。非论文正式消融。</p></div></div>
@@ -864,14 +1059,14 @@ export default function V5FormalRunPage({ onOpenResults, onPreferredMethodConsum
       </div>
       {selectedSuite === "comparison_experiment" && <div className="button-row compact-actions"><button type="button" className="ghost-button" onClick={() => update(() => setSelectedMethods(["hash_serial", "hash_aria", "hash_block_stm", "hash_groundhog", "hash_batch_si"]))}>论文五方法</button><button type="button" className="ghost-button" onClick={() => update(() => setSelectedMethods(["metatrack_latest"]))}>MetaTrack 对照组</button>{/* MBE_METATRACK_UI_RETIRE_V1: obsolete four-routing preset removed; Full and official ablation suites unaffected. */}</div>}
       {selectedSuite === "ablation_experiment" && <div className="ablation-target-grid" data-testid="v5-ablation-targets"><button type="button" className={`experiment-choice-card ${selectedMethods.some((item) => item === "metatrack_latest" || item.startsWith("metatrack_ab_")) || frozenSelected(selectedMethods) ? "" : "selected"}`} aria-pressed={!selectedMethods.some((item) => item === "metatrack_latest" || item.startsWith("metatrack_ab_")) && !frozenSelected(selectedMethods)} onClick={() => update(() => setSelectedMethods([...BATCH_SI_ABLATION_METHOD_IDS]))}><span className="choice-check">{!selectedMethods.some((item) => item === "metatrack_latest" || item.startsWith("metatrack_ab_")) && !frozenSelected(selectedMethods) ? "✓" : ""}</span><strong>Batch-SI</strong><small>已注册完整版本与四个针对性消融。</small></button><button type="button" className={`experiment-choice-card ${selectedMethods.some((item) => item === "metatrack_latest" || item.startsWith("metatrack_ab_")) ? "selected" : ""}`} aria-pressed={selectedMethods.some((item) => item === "metatrack_latest" || item.startsWith("metatrack_ab_"))} onClick={() => update(() => setSelectedMethods([...METATRACK_ABLATION_METHOD_IDS]))}><span className="choice-check">{selectedMethods.some((item) => item === "metatrack_latest" || item.startsWith("metatrack_ab_")) ? "✓" : ""}</span><strong>MetaTrack 旧消融</strong><small>保留历史方法与结果兼容。</small></button><button type="button" className={`experiment-choice-card ${frozenSelected(selectedMethods) ? "selected" : ""}`} aria-pressed={frozenSelected(selectedMethods)} onClick={() => update(() => { setSelectedMethods([...MT_FROZEN_ABLATION_METHOD_IDS]); setTopology({ nodes: 8, shards: 2, validators_per_shard: 4 }); setBlockProduction({ block_size: 1000, block_interval_ms: 100 }); setWorkerCount(8); setWorkload((w) => ({...w, mode: "dataset_original", variantMode: "original_window", variantParameters: {}, txCount: 10000, useFullDataset: false, replayMode: "max_throughput", seedText: "11"})); })}><span className="choice-check">{frozenSelected(selectedMethods) ? "✓" : ""}</span><strong>最新 MetaTwine（冻结10K）</strong><small>Full、三个单消融与 AllBasic；保留旧方法与历史归档。</small></button></div>}
-      <div className="formal-method-groups">
+      {(!v6 || methodView === "cards") && <div className="formal-method-groups">
         {(["stateful", "batch_si", "stateless", "metatrack"] as const).map((family) => {
           const definitions = FORMAL_METHOD_DEFINITIONS.filter((definition) => definition.family === family && (selectedSuite === "ablation_experiment" ? definition.ablationTarget === (frozenSelected(selectedMethods) ? "metatrack_frozen" : selectedMethods.some((item) => item === "metatrack_latest" || item.startsWith("metatrack_ab_")) ? "metatrack" : "batch_si") : selectedSuite === "main_experiment" ? definition.mainVisible : definition.comparisonVisible));
           if (!definitions.length) return null;
           const familyTitle = family === "stateful" ? "有状态执行方法" : family === "batch_si" ? (selectedSuite === "ablation_experiment" ? "Batch-SI 消融变体" : "Batch-SI") : family === "stateless" ? "无状态执行方法" : (selectedSuite === "ablation_experiment" ? "MetaTrack 消融变体" : "MetaTrack 方法");
           return <section key={family} className="method-family"><h4>{familyTitle}</h4><div className="selectable-card-grid">{definitions.map((definition) => {
             const method = methods.find((item) => item.method_id === definition.methodId);
-            if (!method) return null;
+            if (!method || (v6 && !queryMethod(method))) return null;
             const checked = selected.some((item) => item.method_id === method.method_id);
             const forced = selectedSuite === "ablation_experiment" && definition.isFullVariant;
             return <button type="button" key={method.method_id} data-testid={`v5-run-method-${method.method_id}`} aria-pressed={checked} className={`method-choice-card ${checked ? "selected" : ""}`} onClick={() => ["metatrack_nocap_full", "metatrack_nocap_online"].includes(method.method_id) ? toggleNoCapSoloV1(method.method_id) : toggleMethodSelection(method.method_id)} disabled={forced}>
@@ -880,18 +1075,48 @@ export default function V5FormalRunPage({ onOpenResults, onPreferredMethodConsum
             </button>;
           })}</div></section>;
         })}
-      </div>
+      </div>}
+      {v6 && methodView === "table" && <div className="table-wrap mbe-composer-method-table"><table aria-label="兼容方法目录">
+        <thead><tr><th>选择</th><th>执行方法</th><th>方法类别</th><th>本实验类型</th></tr></thead>
+        <tbody>{methods.filter(queryMethod).map((method) => {
+          const definition = methodDefinition(method.method_id);
+          const eligible = !definition || selectedSuite === "ablation_experiment" && Boolean(definition.ablationTarget)
+            || selectedSuite !== "ablation_experiment" && (selectedSuite === "main_experiment" ? definition.mainVisible : definition.comparisonVisible);
+          const checked = selected.some(({ method_id }) => method_id === method.method_id);
+          const required = selectedSuite === "ablation_experiment" && Boolean(checked && definition?.isFullVariant);
+          return <tr key={method.method_id}>
+            <td><input type="checkbox" aria-label={`${method.display_name} ${method.method_id}`} checked={checked} disabled={!eligible || required} onChange={() => {
+              if (["metatrack_nocap_full", "metatrack_nocap_online"].includes(method.method_id)) toggleNoCapSoloV1(method.method_id);
+              else toggleMethodSelection(method.method_id);
+            }} /></td>
+            <td><strong>{method.display_name}</strong><small>{method.method_id}</small>{definition?.description && <small>{definition.description}</small>}</td>
+            <td>{method.role ?? "登记方法"}</td><td>{required ? "必选对照" : eligible ? "可选 · 待预检" : "本类型未开放"}</td>
+          </tr>;
+        })}</tbody>
+      </table>{!methods.some(queryMethod) && <p className="muted">没有匹配的方法。</p>}</div>}
+      {methodView === "cards" && additionalMethods.filter(queryMethod).length > 0 && <details className="v6-scan" open={methodQuery.trim() ? true : undefined}>
+        <summary>已保存的方法与其他注册方法</summary>
+        <div className="v6-field-grid">{additionalMethods.filter(queryMethod).map((method) => <label key={method.method_id}>
+          <span>{method.display_name}</span><input type="checkbox" checked={selectedMethods.includes(method.method_id)} onChange={() => toggleMethodSelection(method.method_id)} />
+        </label>)}</div>
+      </details>}
+      {savedMethodError && <p className="file-error" role="alert">无法载入已保存的方法。{savedMethodError}</p>}
       {!selected.length && <p className="file-error">尚未选择执行方法。</p>}
       {selectedSuite === "ablation_experiment" && <p className="notice">{frozenSelected(selectedMethods) ? "最新 MetaTwine 冻结10K：Full、三个单消融及 AllBasic（WakeOn）；WakeOff 仅供单独基础参考，不能归因于三个机制。" : selectedMethods.some((item) => item === "metatrack_latest" || item.startsWith("metatrack_ab_")) ? "完整 MetaTrack 始终作为主方法；三项主对照为去依赖感知增量执行分片、去本地 exact 状态供应与预取、去临界宽度共识窗口。当前状态对照仍保留版本生存期和可靠写回机制，不代表完整移除状态供应；双轨仍作为 Full 内部优化，历史双轨方法可用于单独诊断。" : "完整 Batch-SI 始终作为主方法；消融变体只复用 Batch-SI 自己的实现，不调用其他方案算法代码。"}</p>}
       {groundhogSelected && <p className="notice" data-testid="v5-groundhog-topology-notice">Groundhog 使用当前选择的节点数、分片数和每片验证节点数。核心复现要求跨片交易比例为 0；多分片时，各分片独立运行 Groundhog。</p>}
     </article>
+  </>;
 
+  const runtimeOptions = <>
     {frozenRuntime && <article className="final-card wide">
       <h3>MetaTwine 运行优化</h3>
       <label><input type="checkbox" checked={windowReadyWakeup} onChange={(event) => update(() => setWindowReadyWakeup(event.target.checked))} /> 完整投影到齐后唤醒提案（Full、NoM1、NoM3）</label>
       <label><input type="checkbox" checked={homePrefetchFast} onChange={(event) => update(() => setHomePrefetchFast(event.target.checked))} /> Home 批量预取快路径（实验性，Full、NoM1、NoM2）</label>
     </article>}
-    <WorkloadSourceEditor state={workload} datasets={datasets} onChange={updateWorkload} requireOriginalWindow={frozenRuntime} />
+  </>;
+
+  const workloadSource = <>
+    <WorkloadSourceEditor state={workload} datasets={datasets} onChange={updateWorkload} requireOriginalWindow={frozenRuntime} includeRegisteredZipf={Boolean(v6)} />
     {workload.mode === "dataset_derived" && thetaOptions.length > 1 && <article className="final-card wide" data-testid="v5-skew-main-preset-panel">
       <div className="section-heading"><div><h3>真实派生/重构负载 · 实验预设</h3><p className="muted">偏斜度主实验直接使用数据集 manifest 已注册的 target_theta 档位，不生成或插值不存在的负载。</p></div></div>
       <div className="experiment-condition-grid">
@@ -900,7 +1125,9 @@ export default function V5FormalRunPage({ onOpenResults, onPreferredMethodConsum
       </div>
       {thetaMainActive && <p className="notice" data-testid="v5-skew-main-summary">已自动切换到负载敏感性实验并生成 {thetaOptions.length} 个独立 child 点：{thetaOptions.map((value) => `θ=${value.toFixed(1)}`).join("、")}。当前“交易规模”按每个 θ 解释；正式矩阵不会把这些点拼成一个大 trace。</p>}
     </article>}
+  </>;
 
+  const blockSettings = <>
     <article className="final-card wide">
       <h3>Block Production</h3>
       <div className="experiment-condition-grid">
@@ -913,9 +1140,11 @@ export default function V5FormalRunPage({ onOpenResults, onPreferredMethodConsum
       </div>
       <p className="muted">Smaller interval values cut blocks faster. Estimated primary block count: <strong data-testid="v5-estimated-block-count">{estimatedPrimaryBlockCount}</strong>.</p>
     </article>
+  </>;
 
+  const topologySettings = <>
     <article className="final-card wide">
-      <div className="section-heading"><div><h3>③ 集群拓扑与节点内执行资源</h3><p className="muted">节点数决定独立 OS 进程数；Worker 是每个节点内部的执行并发上限，不代表节点数量。</p></div></div>
+      <div className="section-heading"><div><h3>{v6 ? "运行环境" : "③ 集群拓扑与节点内执行资源"}</h3><p className="muted">节点数决定独立 OS 进程数；Worker 是每个节点内部的执行并发上限，不代表节点数量。</p></div></div>
       <div className="experiment-condition-grid">
         <NumericInput label="节点数" aria="nodes" value={topology.nodes} min={1} onChange={(value) => update(() => setTopology((current) => topologyWithNodes(current, boundedInteger(value, 1, 128))))} />
         <NumericInput label="分片数" aria="shards" value={topology.shards} min={1} onChange={(value) => update(() => setTopology((current) => topologyWithShards(current, boundedInteger(value, 1, 64))))} />
@@ -932,9 +1161,13 @@ export default function V5FormalRunPage({ onOpenResults, onPreferredMethodConsum
       </div>
       <p className="muted">普通方法对比和消融仍使用 1、2、4、8；拓扑与资源扩展中的 Worker 扫描使用 2、4、8、16、32。</p>
     </article>
+  </>;
 
+  const workloadCheck = <>
     <WorkloadPreviewPanel preview={workloadPreview} dirty={workloadPreviewDirty} error={workloadPreviewError} onPreview={() => void previewWorkload()} disabled={busy} />
+  </>;
 
+  const legacyPoints = <>
     {selectedSuite === "workload_sensitivity" && thetaMainActive && <article className="final-card wide" data-testid="v5-auto-theta-points"><div className="section-heading"><div><h3>自动偏斜度扫描点</h3><p className="muted">预设锁定为 manifest 中的 {thetaOptions.length} 个 θ 点；需要手动编辑时切回“单偏斜度实验”。</p></div></div><p>{thetaOptions.map((value) => `θ=${value.toFixed(1)} / ${compactCount(workload.txCount)}`).join("；")}</p></article>}
 
     {selectedSuite === "workload_sensitivity" && !thetaMainActive && <PointEditor title="负载扫描点" onAdd={() => update(() => setWorkloadPoints((items) => [...items, defaultWorkloadPoint(workload)]))}>{workloadPoints.map((point, index) => <div key={index} className="experiment-condition-grid">
@@ -960,13 +1193,20 @@ export default function V5FormalRunPage({ onOpenResults, onPreferredMethodConsum
       {point.mode === "network_drop" && <NumericInput label="drop_rate" value={point.drop_rate ?? 0.1} min={0.01} max={1} step={0.01} onChange={(value) => update(() => setFaultPoints(replace(faultPoints, index, { ...point, drop_rate: value })))} />}
       <button type="button" onClick={() => update(() => setFaultPoints(faultPoints.filter((_, item) => item !== index)))}>删除点</button>
     </div>)}</PointEditor>}
+  </>;
 
+  const reviewSettings = <>
     <article className="final-card wide">
-      <div className="section-heading"><div><h3>④ 预检、矩阵预览与启动</h3><p className="muted">配置变化后，负载预览和正式矩阵都会失效，必须重新生成。</p></div></div>
-      <p>预计子实验：<strong data-testid="v5-estimated-children">{resources.children}</strong>；预计节点进程启动次数：<strong data-testid="v5-estimated-process-starts">{resources.processStarts}</strong>；预计交易总量：<strong data-testid="v5-estimated-transactions">{resources.transactions}</strong></p>
+      <div className="section-heading"><div><h3>{v6 ? "预检与启动" : "④ 预检、矩阵预览与启动"}</h3><p className="muted">配置变化后，负载预览和正式矩阵都会失效，必须重新生成。</p></div></div>
+      {!v6 && <p>预计子实验：<strong data-testid="v5-estimated-children">{resources.children}</strong>；预计节点进程启动次数：<strong data-testid="v5-estimated-process-starts">{resources.processStarts}</strong>；预计交易总量：<strong data-testid="v5-estimated-transactions">{resources.transactions}</strong></p>}
+      {v6 && <div className="resource-summary-grid">
+        <div><span>子实验</span><strong data-testid="v5-estimated-children">{v6Preview?.response.rows.length ?? (v6ScanPoints === null ? "预检后确定" : resources.children * v6ScanPoints)}</strong><small>{v6Preview ? "后端冻结矩阵" : "预估值"}</small></div>
+        <div><span>单个子实验进程上限</span><strong>{v6Preview?.response.estimated_processes ?? "预检后确定"}</strong><small>业务与管理节点</small></div>
+        <div><span>预计交易数</span><strong data-testid="v5-estimated-transactions">{v6Preview?.response.rows.reduce((sum, row) => sum + row.estimated_transactions, 0) ?? "预检后确定"}</strong><small>来自已编译的负载</small></div>
+      </div>}
       <div className="preflight-panel" data-testid="v5-formal-preflight">
         <PreflightItem ok={Boolean(selectedSuite)} text={`实验类型：${FORMAL_SUITE_DEFINITIONS.find((item) => item.id === selectedSuite)?.title ?? "未选择"}`} />
-        <PreflightItem ok={selected.length > 0 && (selectedSuite !== "comparison_experiment" || selected.length >= 2) && (selectedSuite !== "ablation_experiment" || selected.length >= 2)} text={`实验方法：已选择 ${selected.length} 个`} />
+        <PreflightItem ok={selected.length > 0 && !formalMethodError({ selectedSuite, selected })} text={`实验方法：已选择 ${selected.length} 个`} />
         <PreflightItem ok={workloadRunnable} text={workloadRunnable ? "Workload preview 已通过" : "Workload preview 尚未通过或已经失效"} />
         <PreflightItem ok={topology.nodes === topology.shards * topology.validators_per_shard} text={`拓扑：${topology.nodes} 节点 / ${topology.shards} 分片 / 每片 ${topology.validators_per_shard} 节点；${workerCount} Workers`} />
         <PreflightItem ok={Boolean(preview && previewRequest && previewRunnable)} text={preview && previewRequest ? `正式矩阵：${preview.rows.length} 行${previewRunnable ? "，全部可运行" : "，存在阻断"}` : "正式矩阵尚未生成"} />
@@ -976,18 +1216,111 @@ export default function V5FormalRunPage({ onOpenResults, onPreferredMethodConsum
       <div className="button-row"><button type="button" data-testid="v5-formal-preview-button" onClick={() => void previewMatrix()} disabled={busy || !catalogReady || !selected.length}>预览正式实验矩阵</button><button type="button" data-testid="v5-start-run-group-button" className="v3-secondary-button" onClick={() => void startGroup()} disabled={busy || Boolean(startBlocker)}>启动真实集群实验组</button></div>
       {startBlocker && <p className="file-error" data-testid="v5-start-blocker">无法启动：{startBlocker}</p>}
       {preview && !previewRunnable && <p className="file-error" data-testid="v5-formal-preview-blockers">启动被预览阻断：{previewBlockers.join("；") || "存在不可运行的矩阵行。"}</p>}
+      {v6Preview?.response.blockers.map((blocker) => <p className="file-error" key={blocker}>{blockerLabel(blocker)}</p>)}
       {Object.entries(methodCompatibility).map(([id, result]) => <p key={id} className={result.valid ? "muted" : "file-error"}>方法 {methodDefinition(id)?.title ?? id}：{result.valid ? "兼容" : result.blockers.map(blockerLabel).join("；")}</p>)}
-      {preview && <PreviewTable preview={preview} source={currentSource} datasets={datasets} />}
+      {v6Preview && <div className="v6-preview-identity" data-testid="v6-preview-identity">
+        <span>每个子实验最多启动 {v6Preview.response.estimated_processes.toLocaleString()} 个进程（业务与管理节点）</span>
+        <span>预检摘要 <code>{v6Preview.response.preview_digest}</code></span>
+        <button type="button" className="ghost-button" onClick={() => downloadV6Experiment(v6Preview.request)}>下载实验配置</button>
+        <button type="button" className="ghost-button" onClick={() => downloadV6Preview(v6Preview.response)}>导出冻结矩阵</button>
+      </div>}
+      {v6Preview ? <V6PreviewMatrix preview={v6Preview.response} capabilities={v6?.capabilities ?? null} />
+        : preview && <PreviewTable preview={preview} source={currentSource} datasets={datasets} />}
     </article>
+  </>;
+  if (v6) {
+    const controls = (section: ComponentProps<typeof ExperimentControls>["section"]) => <ExperimentControls
+      section={section} draft={scenarioDraft} suite={selectedSuite} capabilities={v6.capabilities}
+      capabilityError={v6.capabilityError} onChange={updateScenario} onResearchObjectChange={v6.onResearchObjectChange} />;
+    const researchObject = v6.capabilities?.research_objects.find(({ id }) => id === scenarioDraft.researchObject);
+    const templates = (kind: ComponentProps<typeof ComposerTemplates>["kind"]) => <ComposerTemplates
+      kind={kind} projectId={v6.projectId} defaultName={scenarioDraft.name.trim() + (kind === "topology" ? " · 拓扑" : kind === "scenario" ? " · 场景" : "")}
+      getContext={buildComposerRequest} getPayload={() => kind === "draft" ? buildComposerRequest()
+        : kind === "topology" ? topology : { events: activeScenarioEvents(scenarioDraft),
+          ...(scenarioDraft.researchObject === "management_committee" ? { management: scenarioDraft.scenario.management } : {}),
+        }}
+      onApply={restoreTemplate} />;
+    return <section className="v5-formal-run-page v6-composer" data-testid="v5-formal-run-page">
+      <ComposerShell initialStep={v6.initialStep} onExit={v6.onExit && (() => {
+        if (storageErrorListener || !storageError || window.confirm("浏览器未能保存当前草稿。确认离开实验编排？")) v6.onExit?.();
+      })} history={templates("draft")}
+        status={<div className="mbe-composer-status">{storageError && <p className="file-error">{storageError}</p>}{catalogError && <p className="file-error">{catalogError}</p>}{message && <p className="notice">{message}</p>}{error && <p className="file-error" role="alert">{error}</p>}</div>}
+        tools={<><p className="muted" data-testid="v5-run-draft-status">{draftStatus}</p><button type="button" className="ghost-button" data-testid="v5-reset-run-draft" onClick={resetFormalRunDraft}>恢复系统默认配置</button>
+          <button type="button" className="ghost-button" onClick={() => {
+            const payload = buildComposerRequest();
+            if (payload) downloadV6Experiment(payload);
+            else setError("请先补全方法、负载和基础参数。");
+          }}>导出当前草稿</button></>}
+        summary={[
+          ["计划名称", scenarioDraft.name], ["研究对象", researchObject?.title],
+          ["系统方案", selected.map(({ display_name }) => display_name).join("、") || "未选择"],
+          ["负载", (workload.mode === "synthetic" ? "合成负载" : workload.datasetId || "待选择数据集") + " · " + compactCount(currentSource?.requested_tx_count ?? workload.txCount) + " 笔"],
+          ["业务拓扑", topology.nodes + " 节点 · " + topology.shards + " 分片"],
+          ["管理域", scenarioDraft.researchObject === "management_committee" ? scenarioDraft.scenario.management.committee_size + " 活跃 / " + scenarioDraft.scenario.management.candidate_count + " 候选" : "未启用"],
+          ...(scenarioDraft.researchObject === "management_committee" && scenarioDraft.scenario.management.method
+            ? [["管理方法", v6.capabilities?.management_methods?.find(({ id }) => id === scenarioDraft.scenario.management.method?.id)?.title ?? scenarioDraft.scenario.management.method.id] as [string, string]]
+            : []),
+          ["动态事件", activeScenarioEvents(scenarioDraft).length + " 个"],
+          ["子实验", v6Preview?.response.rows.length ?? (v6ScanPoints === null ? "预检后确定" : `${(resources.children * v6ScanPoints).toLocaleString()}（预计）`)],
+          ["执行后端", "本地真实集群"],
+        ]}
+        sections={{
+          object: controls("object"),
+          method: <>
+            {(preferredMethodId || selected.some(({ method_id }) => savedMethods.some((method) => method.method_id === method_id))) && <CurrentMethods suite={selectedSuite} methods={selected} preferredMethodId={preferredMethodId} workerCount={workerCount} childCount={resources.children} />}
+            {methodSelection}{scenarioDraft.researchObject === "management_committee" && controls("policy")}{runtimeOptions}
+          </>,
+          workload: <>{workloadSource}{workloadCheck}</>,
+          topology: <>{topologySettings}{blockSettings}{scenarioDraft.researchObject === "management_committee" && controls("topology")}{templates("topology")}
+            <CompiledTopology rows={v6Preview?.response.rows} busy={busy} onPreview={() => void previewMatrix()} />
+          </>,
+          scenario: <>{controls("scenario")}{templates("scenario")}</>,
+          design: <>{suiteSelection}
+            <article className="final-card wide"><h4>共享条件与重复</h4>
+              <NumericInput label="重复次数" aria="对照重复次数" value={repeats} min={1} max={20} onChange={(value) => update(() => setRepeats(boundedInteger(value, 1, 20)))} />
+              <p className="muted">当前种子 {seeds.join("、") || "未配置"}。对照组共享负载来源、基础拓扑和资源，扫描轴及旧专项点定义各子实验的区别。</p>
+            </article>
+            {controls("scan")}{legacyPoints}</>,
+          review: reviewSettings,
+        }}
+      />
+    </section>;
+  }
 
-    <article className="final-card wide">
-      <div className="section-heading"><div><h3>实验组状态</h3><p className="muted">每个正式 child 最多运行 30 分钟；超时保留诊断但不进入正式 TPS。继续运行前先选择具体 θ / Repeat / 方法；已完成 child 不会出现在候选列表中。</p></div><div className="button-row"><button type="button" onClick={() => void queryGroup()} disabled={!groupId || busy}>重新查询</button><button type="button" data-testid="v5-resume-run-group-button" onClick={() => void openResumeSelection()} disabled={!groupId || !groupDetail || resumeBusy || !["cancelled", "interrupted", "completed_with_failures", "failed"].includes(groupDetail.group.status)}>{resumeBusy ? "读取候选中…" : "选择继续未完成实验 / 重试"}</button><button type="button" data-testid="v5-cancel-run-group-button" onClick={() => void cancelGroup()} disabled={!groupId || !groupDetail || terminal(groupDetail.group.status) || groupDetail.group.status === "cancelling" || cancelBusy}>{groupDetail?.group.status === "cancelling" ? "正在停止…" : cancelBusy ? "正在请求…" : "强制停止实验"}</button></div></div>
-      {groupId && <p><strong>run_group_id：</strong><code>{groupId}</code> {onOpenResults && <button type="button" onClick={() => onOpenResults(groupId)}>查看结果与产物</button>}</p>}
-      {groupDetail && <p className="muted" data-testid="v5-formal-progress-accounting">已完成 {groupDetail.group.completed_child_runs}；失败 {groupDetail.group.failed_child_runs ?? 0}；超时 {groupDetail.group.timed_out_child_runs ?? 0}；中断 {groupDetail.group.interrupted_child_runs ?? 0}；未启动 {groupDetail.group.not_started_child_runs ?? 0}；总计 {groupDetail.group.total_child_runs}。{typeof groupDetail.group.execution_policy?.child_wall_timeout_seconds === "number" ? ` Child 上限 ${groupDetail.group.execution_policy.child_wall_timeout_seconds}s。` : ""}</p>}
-      {resumeCandidates && <ResumeSelectionPanel data={resumeCandidates} busy={resumeBusy} onClose={() => setResumeCandidates(null)} onStart={(mode, ids) => void startSelectedResume(mode, ids)} />}
-      {groupDetail && <GroupStatus detail={groupDetail} />}
-    </article>
+  return <section className="page-grid v5-formal-run-page" data-testid="v5-formal-run-page">
+    {legacyOverview}{suiteSelection}{methodSelection}{runtimeOptions}{workloadSource}{blockSettings}{topologySettings}
+    {workloadCheck}{legacyPoints}{reviewSettings}
+    <FormalRunMonitor key={groupId} groupId={groupId} onOpenResults={onOpenResults} />
   </section>;
+}
+function V6PreviewMatrix({ preview, capabilities }: { preview: V6ExperimentPreview; capabilities: V6Capabilities | null }) {
+  const names = new Map(capabilities?.scan_parameters.map(({ id, title }) => [id, title]));
+  return <div className="table-wrap mbe-composer-matrix">
+    <p data-testid="v5-formal-preview-summary"><strong>冻结矩阵</strong> · {preview.rows.length} 行 · {preview.execution_backend}</p>
+    <table aria-label="正式冻结矩阵">
+      <thead><tr><th>子实验 / 方法</th><th>实际扫描值</th><th>种子 / 重复</th><th>有效拓扑</th><th>校验结果</th></tr></thead>
+      <tbody>{preview.rows.map((row) => {
+        const management = row.v6?.effective_management;
+        const workload = row.workload_point.workload_source;
+        return <tr key={row.child_run_id} data-method-config-id={row.method_config_id}>
+          <td><strong>{row.method.display_name}</strong><small>{row.child_run_id}</small>
+            {isRecord(workload) && typeof workload.dataset_id === "string" && <small>{workload.dataset_id} · {stringValue(workload.variant_mode)}</small>}
+            <small>{row.estimated_transactions.toLocaleString()} 笔交易</small></td>
+          <td>{Object.entries(row.v6?.scan_values ?? {}).map(([key, value]) => <div key={key}>{names.get(key) ?? key} = {String(value)}</div>)}
+            {row.scan_variable && !Object.keys(row.v6?.scan_values ?? {}).includes(row.scan_variable) && <small>{row.scan_variable} · {row.scan_value}</small>}</td>
+          <td>{row.seed} / {row.repeat_index + 1}</td>
+          <td>{stringValue(row.topology_point.nodes)} 节点 / {stringValue(row.topology_point.shards)} 分片
+            {management && <small>{management.committee_size} 位活跃成员 / {management.candidate_count} 个候选 · {management.method
+              ? (capabilities?.management_methods?.find(({ id }) => id === management.method?.id)?.title ?? management.method.id)
+              : `替换 ${management.replace_count}`}</small>}
+            {management?.method && <small>{management.method.parameters.mode} · {management.method.parameters.distribution} · 每 {management.method.parameters.evaluation_every} 轮评价</small>}</td>
+          <td>{row.runnable && !row.blockers.length ? <strong>可运行</strong> : <strong className="file-error">已阻止</strong>}
+            {row.blockers.map((blocker) => <small key={blocker}>{blockerLabel(blocker)}</small>)}
+            {row.warnings.map((warning) => <small key={warning}>{warning}</small>)}</td>
+        </tr>;
+      })}</tbody>
+    </table>
+  </div>;
 }
 
 function PreviewTable({ preview, source, datasets }: { preview: V5FormalPreviewResponse; source: V5WorkloadSourceSpec | null; datasets: V5WorkloadDatasetSummary[] }) {
@@ -1011,6 +1344,7 @@ function PreviewTable({ preview, source, datasets }: { preview: V5FormalPreviewR
           <th>estimated_blocks</th>
           <th>nodes</th>
           <th>workers</th>
+          {preview.rows.some((row) => row.v6) && <><th>扫描变量</th><th>管理进程 / 成员 / 替换</th></>}
           <th>truth</th>
           <th>materialization</th>
           <th>兼容性</th>
@@ -1031,6 +1365,8 @@ function PreviewTable({ preview, source, datasets }: { preview: V5FormalPreviewR
         <td>{stringValue(row.estimated_block_count)}</td>
         <td>{stringValue(row.topology_point.nodes)}</td>
         <td>{stringValue(row.topology_point.worker_count ?? row.method.plugin_config_overrides?.block_executor?.worker_count)}</td>
+        {row.v6 && <><td>{Object.entries(row.v6.scan_values ?? {}).map(([variable, value]) => variable + " = " + value).join(" · ") || "—"}</td>
+          <td>{row.v6.effective_management ? [row.v6.effective_management.candidate_count, row.v6.effective_management.committee_size, row.v6.effective_management.replace_count].join(" / ") : "—"}</td></>}
         <td className="matrix-truth-cell">{source?.source_type === "dataset" ? (datasets.find((item) => item.dataset_id === source.dataset_id)?.truth_label ?? "dataset_truth_label_unavailable") : "synthetic_generated"}</td>
         <td className="matrix-materialization-cell">{source?.source_type === "dataset" ? "child_start_before_materialization" : "not_required"}</td>
         <td className="matrix-compatibility-cell">{row.runnable ? "可运行" : row.blockers.map(blockerLabel).join("；") || "已阻止"}</td>
@@ -1062,246 +1398,24 @@ function PointEditor({ title, onAdd, children }: { title: string; onAdd: () => v
   return <article className="final-card wide" data-testid={`v5-point-editor-${title}`}><div className="section-heading"><h3>{title}</h3><button type="button" onClick={onAdd}>添加扫描点</button></div>{children}</article>;
 }
 
-function ResumeSelectionPanel({ data, busy, onStart, onClose }: { data: V5FormalResumeCandidates; busy: boolean; onStart: (mode: V5FormalResumeMode, ids: string[]) => void; onClose: () => void }) {
-  const preferredMode: V5FormalResumeMode = data.resume_unfinished_count > 0 ? "resume_unfinished" : "retry_failed";
-  const [mode, setMode] = useState<V5FormalResumeMode>(preferredMode);
-  const [selected, setSelected] = useState<string[]>([]);
-  const [thetaFilter, setThetaFilter] = useState("all");
-  const [repeatFilter, setRepeatFilter] = useState("all");
-  const [methodFilter, setMethodFilter] = useState("all");
-
-  useEffect(() => {
-    const nextMode: V5FormalResumeMode = data.resume_unfinished_count > 0 ? "resume_unfinished" : "retry_failed";
-    setMode(nextMode);
-    setSelected(data.candidates.filter((item) => item.mode === nextMode).map((item) => item.child_run_id));
-    setThetaFilter("all"); setRepeatFilter("all"); setMethodFilter("all");
-  }, [data]);
-
-  const modeCandidates = useMemo(() => data.candidates.filter((item) => item.mode === mode), [data, mode]);
-  const thetaOptions = useMemo(() => [...new Set(modeCandidates.map((item) => resumeThetaValue(item)).filter((item) => item !== "—"))].sort((a, b) => Number(a) - Number(b)), [modeCandidates]);
-  const repeatOptions = useMemo(() => [...new Set(modeCandidates.map((item) => String(item.repeat_index)))].sort((a, b) => Number(a) - Number(b)), [modeCandidates]);
-  const methodOptions = useMemo(() => [...new Map(modeCandidates.map((item) => [item.method_config_id ?? item.method_name ?? "", item.method_name ?? item.method_config_id ?? ""] as const)).entries()].filter(([id]) => id), [modeCandidates]);
-  const visible = modeCandidates.filter((item) => (thetaFilter === "all" || resumeThetaValue(item) === thetaFilter) && (repeatFilter === "all" || String(item.repeat_index) === repeatFilter) && (methodFilter === "all" || (item.method_config_id ?? item.method_name ?? "") === methodFilter));
-  const selectedSet = new Set(selected);
-  const chosen = modeCandidates.filter((item) => selectedSet.has(item.child_run_id));
-  const totalTx = chosen.reduce((sum, item) => sum + Number(item.estimated_transactions || 0), 0);
-  const totalProcesses = chosen.reduce((sum, item) => sum + Number(item.estimated_processes || 0), 0);
-
-  function changeMode(next: V5FormalResumeMode) {
-    setMode(next);
-    setSelected(data.candidates.filter((item) => item.mode === next).map((item) => item.child_run_id));
-    setThetaFilter("all"); setRepeatFilter("all"); setMethodFilter("all");
+function formalMethodError(input: { selectedSuite: V5FormalSuite; selected: V5FormalMethod[] }): string | null {
+  // MBE_MT_ONE_METHOD_V1: comparison allows one or more methods; zero is rejected before preflight.
+  if (input.selectedSuite === "ablation_experiment") {
+    const mains = input.selected.filter((method) => method.role === "main");
+    const variants = input.selected.filter((method) => method.role === "ablation" || method.role === "baseline");
+    if (mains.length !== 1 || variants.length < 1) return "消融实验至少需要一个完整版本和一个消融变体。";
   }
-  function toggleChild(id: string) { setSelected((current) => current.includes(id) ? current.filter((item) => item !== id) : [...current, id]); }
-  function selectVisible() { setSelected((current) => [...new Set([...current, ...visible.map((item) => item.child_run_id)])]); }
-  function clearVisible() { const ids = new Set(visible.map((item) => item.child_run_id)); setSelected((current) => current.filter((item) => !ids.has(item))); }
-
-  return <article className="final-card wide" data-testid="v5-resume-selection-panel">
-    <div className="section-heading"><div><h4>选择继续 / 重试子实验</h4><p className="muted">默认只选择未启动/中断项；失败和超时需要切换到“重试失败/超时”后明确勾选。候选顺序按 θ → Repeat → 方法排列。</p></div><button type="button" className="ghost-button" onClick={onClose} disabled={busy}>关闭</button></div>
-    <div className="button-row">
-      <button type="button" aria-pressed={mode === "resume_unfinished"} onClick={() => changeMode("resume_unfinished")}>继续未启动 / 中断 ({data.resume_unfinished_count})</button>
-      <button type="button" aria-pressed={mode === "retry_failed"} onClick={() => changeMode("retry_failed")}>重试失败 / 超时 ({data.retry_failed_count})</button>
-    </div>
-    <div className="experiment-condition-grid">
-      <label><span>θ / α</span><select value={thetaFilter} onChange={(event) => setThetaFilter(event.target.value)}><option value="all">全部</option>{thetaOptions.map((value) => <option key={value} value={value}>{value}</option>)}</select></label>
-      <label><span>Repeat</span><select value={repeatFilter} onChange={(event) => setRepeatFilter(event.target.value)}><option value="all">全部</option>{repeatOptions.map((value) => <option key={value} value={value}>{Number(value) + 1}</option>)}</select></label>
-      <label><span>方法</span><select value={methodFilter} onChange={(event) => setMethodFilter(event.target.value)}><option value="all">全部</option>{methodOptions.map(([id, name]) => <option key={id} value={id}>{name}</option>)}</select></label>
-      <div className="button-row"><button type="button" onClick={selectVisible}>全选当前筛选</button><button type="button" onClick={clearVisible}>清空当前筛选</button></div>
-    </div>
-    <p data-testid="v5-resume-selection-summary"><strong>已选择：</strong>{chosen.length} child；<strong>预计交易：</strong>{totalTx.toLocaleString()}；<strong>预计节点进程启动：</strong>{totalProcesses.toLocaleString()}。</p>
-    <div className="table-wrap formal-matrix-wrap"><table data-testid="v5-resume-candidate-table"><thead><tr><th>选择</th><th>θ/α</th><th>Repeat</th><th>方法</th><th>当前状态</th><th>Attempt</th><th>交易数</th><th>Child ID</th></tr></thead><tbody>{visible.map((item) => <tr key={item.child_run_id}><td><input type="checkbox" checked={selectedSet.has(item.child_run_id)} onChange={() => toggleChild(item.child_run_id)} /></td><td>{resumeThetaValue(item)}</td><td>{item.repeat_index + 1}</td><td>{item.method_name ?? item.method_config_id ?? "—"}</td><td>{statusLabel(item.status)}{item.execution_status && item.execution_status !== item.status ? ` / ${statusLabel(item.execution_status)}` : ""}</td><td>{item.attempt}</td><td>{item.estimated_transactions.toLocaleString()}</td><td><code>{item.child_run_id}</code></td></tr>)}</tbody></table></div>
-    {!visible.length && <p className="muted">当前筛选没有候选子实验。</p>}
-    <div className="button-row"><button type="button" className="v3-secondary-button" onClick={() => onStart(mode, chosen.map((item) => item.child_run_id))} disabled={busy || !chosen.length || !data.selection_allowed}>{busy ? "正在启动…" : `开始选中的 ${chosen.length} 个子实验`}</button></div>
-  </article>;
+  if (input.selectedSuite === "main_experiment" && input.selected.length !== 1) return "主实验只能选择一个研究方案。";
+  if (input.selectedSuite === "fault_recovery_experiment" && input.selected.length !== 1) return "故障与恢复实验只能选择一个方法。";
+  return null;
 }
 
-function resumeThetaValue(item: { target_theta?: number | null; target_alpha?: number | null; scan_value?: string }): string {
-  if (typeof item.target_theta === "number") return String(item.target_theta);
-  if (typeof item.target_alpha === "number") return String(item.target_alpha);
-  return item.scan_value && item.scan_value.length < 32 ? item.scan_value : "—";
-}
-
-function GroupStatus({ detail }: { detail: V5FormalRunGroupDetail }) {
-  const [issueDetail, setIssueDetail] = useState<{
-    childId: string;
-    method: string;
-    execution: string;
-    artifact: string;
-    eligibility: string;
-    severity: "error" | "warning";
-    text: string;
-  } | null>(null);
-  const [issueCopied, setIssueCopied] = useState(false);
-
-  const copyIssueDetail = async () => {
-    if (!issueDetail) return;
-    try {
-      if (navigator.clipboard?.writeText) {
-        await navigator.clipboard.writeText(issueDetail.text);
-      } else {
-        const textarea = document.createElement("textarea");
-        textarea.value = issueDetail.text;
-        textarea.style.position = "fixed";
-        textarea.style.opacity = "0";
-        document.body.appendChild(textarea);
-        textarea.select();
-        document.execCommand("copy");
-        textarea.remove();
-      }
-      setIssueCopied(true);
-      window.setTimeout(() => setIssueCopied(false), 1600);
-    } catch {
-      setIssueCopied(false);
-    }
+function readBlockProduction(selections: V5PluginSelection[]): BlockProduction {
+  const config = selections.find(({ category }) => category === "block_producer")?.config;
+  return {
+    block_size: finiteNumber(config?.block_size, defaultBlockProduction.block_size),
+    block_interval_ms: finiteNumber(config?.interval_ms, defaultBlockProduction.block_interval_ms),
   };
-  const failed = detail.children.filter((child) => ["failed", "blocked"].includes(child.status)).length;
-  return <><p data-testid="v5-formal-group-summary"><strong>状态：</strong>{statusLabel(detail.group.status)}；<strong>执行后端：</strong>{backendLabel(detail.group.execution_backend)}；<strong>子实验：</strong>{detail.group.completed_child_runs}/{detail.group.total_child_runs}；<strong>失败：</strong>{failed}</p><div className="table-wrap"><table data-testid="v5-formal-child-table"><thead><tr><th>子实验</th><th>实验类型</th><th>方法</th><th>种子</th><th>交易</th><th>执行状态</th><th>产物状态</th><th>正式结果</th><th>无回退</th><th>阻断原因</th></tr></thead><tbody>{detail.children.map((child) => {
-    const execution = child.execution_status ?? child.result?.summary?.execution_status ?? child.status;
-    const artifact = child.artifact_status ?? child.result?.summary?.artifact_status;
-    const eligible = child.formal_eligibility ?? child.result?.summary?.formal_eligibility;
-    const blockers = [...(child.execution_gate?.blockers ?? child.result?.summary?.execution_gate?.blockers ?? []), ...(child.artifact_gate?.blockers ?? child.result?.summary?.artifact_gate?.blockers ?? [])];
-    const issueItems = Array.from(new Set([
-      ...blockers.map((item) => String(item)),
-      ...(child.error ? [String(child.error)] : []),
-    ].map((item) => item.trim()).filter(Boolean)));
-    const isFailure = ["failed", "blocked"].includes(String(execution ?? "").toLowerCase()) || ["failed", "blocked"].includes(String(child.status ?? "").toLowerCase());
-    const hasWarning = artifact === "incomplete" || eligible === false || issueItems.length > 0;
-    const severity: "error" | "warning" = isFailure ? "error" : "warning";
-    const eligibilityLabel = eligible === true ? "可用" : eligible === false ? "不可用" : "未提供";
-    const issueText = [
-      `child_run_id: ${child.child_run_id}`,
-      `method: ${child.method.display_name}`,
-      `execution_status: ${execution ?? "未提供"}`,
-      `artifact_status: ${artifact ?? "未提供"}`,
-      `formal_result: ${eligibilityLabel}`,
-      "",
-      ...issueItems.map((item, index) => `${index + 1}. ${item}`),
-    ].join("\n");
-    const executionLabel = execution === "completed" ? "已完成" : execution === "failed" ? "失败" : String(execution ?? "未提供");
-    const artifactLabel = artifact === "complete" ? "完整" : artifact === "incomplete" ? "不完整" : String(artifact ?? "未提供");
-    return <tr key={child.child_run_id}><td>{child.child_run_id}</td><td>{suiteLabel(child.suite_type)}</td><td>{child.method.display_name}</td><td>{child.seed}</td><td>{child.estimated_transactions}</td><td>{executionLabel}</td><td>{artifactLabel}</td><td>{eligible === true ? "可用" : eligible === false ? "不可用" : "未提供"}</td><td>{child.result?.summary?.no_fallback === undefined ? "未提供" : String(child.result.summary.no_fallback)}</td><td style={{ whiteSpace: "nowrap" }}>{issueItems.length || hasWarning ? <button
-      type="button"
-      data-testid="v5-formal-issue-button"
-      onClick={() => {
-        setIssueCopied(false);
-        setIssueDetail({
-          childId: child.child_run_id,
-          method: child.method.display_name,
-          execution: executionLabel,
-          artifact: artifactLabel,
-          eligibility: eligibilityLabel,
-          severity,
-          text: issueText,
-        });
-      }}
-      style={{
-        display: "inline-flex",
-        alignItems: "center",
-        gap: 6,
-        minHeight: 30,
-        padding: "4px 10px",
-        borderRadius: 999,
-        border: severity === "error" ? "1px solid #fecaca" : "1px solid #fde68a",
-        background: severity === "error" ? "#fef2f2" : "#fffbeb",
-        color: severity === "error" ? "#b91c1c" : "#92400e",
-        fontWeight: 700,
-        fontSize: 12,
-        lineHeight: 1,
-        whiteSpace: "nowrap",
-        cursor: "pointer",
-      }}
-      aria-label={`${severity === "error" ? "失败" : "警告"}详情：${child.child_run_id}`}
-    >{severity === "error" ? "失败详情" : "警告详情"} · {Math.max(issueItems.length, 1)}</button> : <span className="muted">无</span>}</td></tr>;
-  })}</tbody></table></div>{issueDetail && <div
-    data-testid="v5-formal-issue-dialog"
-    role="presentation"
-    onMouseDown={(event) => {
-      if (event.target === event.currentTarget) setIssueDetail(null);
-    }}
-    style={{
-      position: "fixed",
-      inset: 0,
-      zIndex: 10000,
-      display: "flex",
-      alignItems: "center",
-      justifyContent: "center",
-      padding: 24,
-      background: "rgba(15, 23, 42, 0.48)",
-      backdropFilter: "blur(2px)",
-    }}
-  >
-    <section
-      role="dialog"
-      aria-modal="true"
-      aria-label="实验异常详情"
-      style={{
-        width: "calc(100vw - 48px)",
-        maxWidth: 920,
-        maxHeight: "82vh",
-        display: "flex",
-        flexDirection: "column",
-        overflow: "hidden",
-        borderRadius: 16,
-        border: "1px solid #e2e8f0",
-        background: "#ffffff",
-        boxShadow: "0 24px 70px rgba(15, 23, 42, 0.28)",
-      }}
-    >
-      <div style={{ display: "flex", alignItems: "flex-start", justifyContent: "space-between", gap: 16, padding: "18px 20px", borderBottom: "1px solid #e2e8f0" }}>
-        <div style={{ minWidth: 0 }}>
-          <div style={{ display: "flex", alignItems: "center", flexWrap: "wrap", gap: 8 }}>
-            <strong style={{ fontSize: 17 }}>实验异常详情</strong>
-            <span style={{
-              display: "inline-flex",
-              alignItems: "center",
-              padding: "4px 9px",
-              borderRadius: 999,
-              background: issueDetail.severity === "error" ? "#fef2f2" : "#fffbeb",
-              color: issueDetail.severity === "error" ? "#b91c1c" : "#92400e",
-              fontSize: 12,
-              fontWeight: 700,
-            }}>{issueDetail.severity === "error" ? "失败" : "警告"}</span>
-          </div>
-          <div className="muted" style={{ marginTop: 7, overflowWrap: "anywhere" }}>{issueDetail.method} · {issueDetail.childId}</div>
-        </div>
-        <button type="button" onClick={() => setIssueDetail(null)} aria-label="关闭异常详情" style={{ flex: "0 0 auto" }}>关闭</button>
-      </div>
-      <div style={{ display: "grid", gridTemplateColumns: "repeat(3, minmax(0, 1fr))", gap: 10, padding: "14px 20px 0" }}>
-        <div><span className="muted">执行状态</span><div><strong>{issueDetail.execution}</strong></div></div>
-        <div><span className="muted">产物状态</span><div><strong>{issueDetail.artifact}</strong></div></div>
-        <div><span className="muted">正式结果</span><div><strong>{issueDetail.eligibility}</strong></div></div>
-      </div>
-      <div style={{ minHeight: 0, padding: 20, flex: "1 1 auto", overflow: "hidden" }}>
-        <pre style={{
-          boxSizing: "border-box",
-          width: "100%",
-          maxHeight: "52vh",
-          margin: 0,
-          padding: 14,
-          overflow: "auto",
-          whiteSpace: "pre-wrap",
-          overflowWrap: "anywhere",
-          wordBreak: "break-word",
-          borderRadius: 10,
-          border: "1px solid #e2e8f0",
-          background: "#f8fafc",
-          color: "#0f172a",
-          fontSize: 12,
-          lineHeight: 1.65,
-        }}>{issueDetail.text}</pre>
-      </div>
-      <div style={{ display: "flex", justifyContent: "flex-end", gap: 10, padding: "0 20px 18px" }}>
-        <button type="button" onClick={() => void copyIssueDetail()} data-testid="v5-formal-issue-copy" style={{ display: "inline-flex", alignItems: "center", gap: 7 }}>
-          <svg aria-hidden="true" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
-            <rect x="9" y="9" width="11" height="11" rx="2" />
-            <path d="M15 9V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v7a2 2 0 0 0 2 2h3" />
-          </svg>
-          {issueCopied ? "已复制" : "复制详情"}
-        </button>
-        <button type="button" onClick={() => setIssueDetail(null)}>关闭</button>
-      </div>
-    </section>
-  </div>}</>;
 }
 
 function formError(input: { catalogReady: boolean; selected: V5FormalMethod[]; selectedSuite: V5FormalSuite; topology: Topology; blockProduction: BlockProduction; source: V5WorkloadSourceSpec | null; seeds: number[]; repeats: number; workloadPoints: WorkloadPoint[]; topologyPoints: TopologyPoint[]; faultPoints: FaultPoint[]; estimatedChildren: number; workloadRunnable: boolean; workerCount: number }): string | null {
@@ -1324,14 +1438,8 @@ function formError(input: { catalogReady: boolean; selected: V5FormalMethod[]; s
   if (!globalThis.Number.isInteger(input.repeats) || input.repeats < 1 || input.repeats > 20) return "重复次数必须是 1 到 20 的整数。";
   if (!globalThis.Number.isInteger(input.blockProduction.block_size) || input.blockProduction.block_size < 10 || input.blockProduction.block_size > 5000) return "block_size 必须是 10 到 5000 的整数。";
   if (!globalThis.Number.isInteger(input.blockProduction.block_interval_ms) || input.blockProduction.block_interval_ms < 25 || input.blockProduction.block_interval_ms > 5000) return "block_interval_ms 必须是 25 到 5000 的整数。";
-  // MBE_MT_ONE_METHOD_V1: comparison allows one or more methods; zero remains rejected above.
-  if (input.selectedSuite === "ablation_experiment") {
-    const mains = input.selected.filter((method) => method.role === "main");
-    const variants = input.selected.filter((method) => method.role === "ablation" || method.role === "baseline");
-    if (mains.length !== 1 || variants.length < 1) return "消融实验至少需要一个完整版本和一个消融变体。";
-  }
-  if (input.selectedSuite === "main_experiment" && input.selected.length !== 1) return "主实验只能选择一个研究方案。";
-  if (input.selectedSuite === "fault_recovery_experiment" && input.selected.length !== 1) return "故障与恢复实验只能选择一个方法。";
+  const methodsError = formalMethodError(input);
+  if (methodsError) return methodsError;
   if (input.selectedSuite === "workload_sensitivity" && input.workloadPoints.length < 2) return "负载敏感性实验至少需要两个负载扫描点。";
   if (input.selectedSuite === "topology_scaling") {
     if (input.topologyPoints.length < 2) return "拓扑与资源扩展实验至少需要两个扫描点。";
@@ -1370,7 +1478,6 @@ function boundedInteger(value: number, min: number, max: number): number { if (!
 function snapAlpha(value: number): number { return alphaValues.reduce((best, item) => Math.abs(item - value) < Math.abs(best - value) ? item : best, 0); }
 function toggle<T>(item: T, values: T[]): T[] { return values.includes(item) ? values.filter((value) => value !== item) : [...values, item]; }
 function replace<T>(items: T[], index: number, value: T): T[] { return items.map((item, current) => current === index ? value : item); }
-function terminal(status: string): boolean { return ["completed", "completed_with_failures", "failed", "cancelled", "interrupted"].includes(status); }
 function errorMessage(error: unknown): string { return error instanceof Error ? error.message : String(error); }
 function stringValue(value: unknown): string { return value === undefined || value === null || value === "" ? "未提供" : String(value); }
 function cleanWorkloadPoints(points: WorkloadPoint[]): Array<Record<string, number>> { return points.map((point) => Object.fromEntries(Object.entries(point).filter(([, value]) => typeof value === "number" && globalThis.Number.isFinite(value))) as Record<string, number>); }

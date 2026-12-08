@@ -467,3 +467,7 @@ Every V5 work round final report must include:
 22. 本轮没有修改的业务代码范围
 23. 下一步应该进入的阶段
 ```
+
+## V6 integration
+
+For authorized V6 work use the V6 architecture document. V5 behavior and evidence boundaries remain the compatibility baseline.

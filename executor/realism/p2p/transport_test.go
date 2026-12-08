@@ -35,11 +35,14 @@ func TestP2PFaultPolicyDelayLogsRealDelay(t *testing.T) {
 		received <- msg
 		return nil
 	})
+	b.Log.EnableApplicationTraffic()
 	if err := b.Start(ctx); err != nil {
 		t.Fatal(err)
 	}
 	defer b.Stop()
 	a := NewTransport("n0", "127.0.0.1:0", []Peer{{NodeID: "n1", ListenAddr: b.ListenAddr}}, nil)
+	defer a.Stop()
+	a.Log.EnableApplicationTraffic()
 	a.SetFaultPolicy(faults.Policy{Enabled: true, DelayMS: 25, Seed: 1})
 	msg, err := NewEnvelope(MessageNodeHello, "n0", "n1", "s0", 1, 0, 1, map[string]string{"hello": "world"})
 	if err != nil {
@@ -59,6 +62,17 @@ func TestP2PFaultPolicyDelayLogsRealDelay(t *testing.T) {
 	}
 	if !hasLogDirection(a.Log.Entries(), "fault_delay_send") {
 		t.Fatalf("expected fault_delay_send log")
+	}
+	var encoded bytes.Buffer
+	if err := Encode(&encoded, msg); err != nil {
+		t.Fatal(err)
+	}
+	length := uint64(encoded.Len())
+	if actual, ok := a.Log.ApplicationTraffic(); !ok || actual != (ApplicationTraffic{SentMessages: 1, SentBytes: length}) {
+		t.Fatalf("sender envelope evidence %+v", actual)
+	}
+	if actual, ok := b.Log.ApplicationTraffic(); !ok || actual != (ApplicationTraffic{ReceivedMessages: 1, ReceivedBytes: length}) {
+		t.Fatalf("receiver envelope evidence %+v", actual)
 	}
 }
 

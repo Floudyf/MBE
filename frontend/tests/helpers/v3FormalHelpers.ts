@@ -28,7 +28,7 @@ export function collectBrowserDiagnostics(page: Page) {
 }
 
 export async function openV3Console(page: Page) {
-  await page.goto("/");
+  await page.goto("/?workspace=legacy");
   const navigation = page.getByTestId("primary-navigation");
   await navigation.getByRole("button", { name: "高级功能", exact: true }).click();
   const advanced = page.getByTestId("advanced-navigation");

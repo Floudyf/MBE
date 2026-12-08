@@ -75,6 +75,8 @@ _EVIDENCE_NAME_TOKENS = (
     "batch_si",
     "groundhog",
     "block_stm",
+    "management/",
+    "v6_network_events",
 )
 
 
@@ -106,6 +108,8 @@ def group_summary(group: dict, *, children: list[dict] | None = None) -> dict:
     plan = group.get("plan") if isinstance(group.get("plan"), dict) else {}
     methods = plan.get("methods") if isinstance(plan.get("methods"), list) else []
     body = {key: deepcopy(group.get(key)) for key in _SUMMARY_KEYS}
+    if "v6" in group:
+        body["v6"] = deepcopy(group["v6"])
     if children is not None:
         body["failed_child_runs"] = sum(item.get("status") == "failed" for item in children)
         body["blocked_child_runs"] = sum(item.get("status") == "blocked" for item in children)
@@ -150,6 +154,8 @@ def group_detail(group: dict, children: list[dict]) -> dict:
 
 def child_summary(child: dict) -> dict:
     body = {key: deepcopy(child.get(key)) for key in _CHILD_KEYS}
+    if "v6" in child:
+        body["v6"] = deepcopy(child["v6"])
     result = child.get("result") if isinstance(child.get("result"), dict) else {}
     artifacts = [item for item in result.get("artifacts", []) if isinstance(item, dict)]
     body["runtime_artifact_count"] = len(artifacts)

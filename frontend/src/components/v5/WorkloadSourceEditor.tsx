@@ -100,19 +100,25 @@ export function canonicalFormalDatasetId(id: string): string {
   return FORMAL_SEMANTIC_FALLBACK[id] ?? id;
 }
 
-export function publishedWorkloadDatasets(datasets: V5WorkloadDatasetSummary[], mode: WorkloadMode): V5WorkloadDatasetSummary[] {
+export function publishedWorkloadDatasets(datasets: V5WorkloadDatasetSummary[], mode: WorkloadMode, includeRegisteredZipf = false): V5WorkloadDatasetSummary[] {
   if (mode === "synthetic") return [];
-  return datasets.filter((dataset) => PUBLISHED_V5_DATASETS.has(dataset.dataset_id) && !FORMAL_HIDDEN_SEMANTIC.has(dataset.dataset_id) && definitionsForMode(dataset, mode).length > 0);
+  return datasets.filter((dataset) => {
+    if (FORMAL_HIDDEN_SEMANTIC.has(dataset.dataset_id)) return false;
+    const definitions = definitionsForMode(dataset, mode);
+    if (PUBLISHED_V5_DATASETS.has(dataset.dataset_id)) return definitions.length > 0;
+    return includeRegisteredZipf && mode === "dataset_derived" && definitions.some(({ variant_mode, parameters }) =>
+      ["contract_zipf", "key_zipf"].includes(variant_mode) && parameters?.some(({ name }) => name === "target_alpha"));
+  });
 }
 
-export default function WorkloadSourceEditor({ state, datasets, onChange, requireOriginalWindow = false }: { state: WorkloadEditorState; datasets: V5WorkloadDatasetSummary[]; onChange: (state: WorkloadEditorState) => void; requireOriginalWindow?: boolean }) {
-  const visibleDatasets = publishedWorkloadDatasets(datasets, state.mode);
+export default function WorkloadSourceEditor({ state, datasets, onChange, requireOriginalWindow = false, includeRegisteredZipf = false }: { state: WorkloadEditorState; datasets: V5WorkloadDatasetSummary[]; onChange: (state: WorkloadEditorState) => void; requireOriginalWindow?: boolean; includeRegisteredZipf?: boolean }) {
+  const visibleDatasets = publishedWorkloadDatasets(datasets, state.mode, includeRegisteredZipf);
   const dataset = visibleDatasets.find((item) => item.dataset_id === state.datasetId);
   const originalWindow = (item: V5WorkloadVariantDefinition) => item.variant_mode === "original_window";
   const modeDefinitions = definitionsForMode(dataset, state.mode).filter((item) => !requireOriginalWindow || state.mode !== "dataset_original" || originalWindow(item));
   const selectedDefinition = modeDefinitions.find((item) => item.variant_mode === state.variantMode) ?? modeDefinitions[0];
   const hasOriginalDataset = publishedWorkloadDatasets(datasets, "dataset_original").some((item) => item.selectable);
-  const hasDerivedDataset = publishedWorkloadDatasets(datasets, "dataset_derived").some((item) => item.selectable);
+  const hasDerivedDataset = publishedWorkloadDatasets(datasets, "dataset_derived", includeRegisteredZipf).some((item) => item.selectable);
   const datasetDisabled = state.mode !== "synthetic" && (!dataset || !dataset.selectable || !selectedDefinition || !(state.useFullDataset ? (dataset.allow_full_dataset !== false) : validDatasetCounts(dataset).includes(state.txCount)));
   const supportedCounts = validDatasetCounts(dataset);
   const supportsFull = Boolean(dataset && dataset.allow_full_dataset !== false && dataset.row_count > 0);
@@ -132,7 +138,7 @@ export default function WorkloadSourceEditor({ state, datasets, onChange, requir
 
   function selectMode(mode: WorkloadMode) {
     if (mode === "synthetic") { patch({ mode, useFullDataset: false }); return; }
-    const choices = publishedWorkloadDatasets(datasets, mode);
+    const choices = publishedWorkloadDatasets(datasets, mode, includeRegisteredZipf);
     const candidateDataset = choices.find((item) => item.dataset_id === state.datasetId && item.selectable) ?? choices.find((item) => item.selectable);
     const definition = defaultDefinition(candidateDataset, mode);
     const parameters = initialParameters(definition);

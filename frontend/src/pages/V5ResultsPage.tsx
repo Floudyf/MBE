@@ -1,5 +1,7 @@
 // MBE_V5_RESULTS_UI_FINAL_CN_CLOSURE_20260814_V4
 import { useEffect, useRef, useState } from "react";
+import { listWorkspaceRuns } from "../v6/workspaceApi";
+import { hasBusinessNetworkEvents } from "../v6/NetworkEvidence";
 
 import {
   analyzeV5FormalTimeoutExtrapolation,
@@ -36,6 +38,7 @@ import V5AnalysisPanel from "../components/v5/V5AnalysisPanel";
 import V5SkewTpsChart from "../components/v5/V5SkewTpsChart"; // V5_SKEW_TPS_CHART_V1
 import V5ArtifactCatalog from "../components/v5/V5ArtifactCatalog";
 import V5ChildDetail from "../components/v5/V5ChildDetail";
+import ScenarioResult from "../v6/ScenarioResult";
 import V5GroupSummary from "../components/v5/V5GroupSummary";
 import V5ResultsDashboard from "../components/v5/V5ResultsDashboard";
 import { backendLabel, booleanLabel, statusLabel, suiteLabel } from "../v5Labels";
@@ -45,7 +48,7 @@ import "../v5UiPolish.css";
 const recentGroupKey = "mbe.v5FormalRunGroupId";
 const terminalStatuses = ["completed", "completed_with_failures", "failed", "cancelled"];
 
-export default function V5ResultsPage({ preferredGroupId = "" }: { preferredGroupId?: string }) {
+export default function V5ResultsPage({ preferredGroupId = "", projectId, workbench = false, initialTab }: { preferredGroupId?: string; projectId?: string; workbench?: boolean; initialTab?: "artifacts" }) {
   const [groups, setGroups] = useState<V5FormalRunGroupSummary[]>([]);
   const [selectorGroups, setSelectorGroups] = useState<V5FormalRunGroupSummary[]>([]);
   const [detail, setDetail] = useState<V5FormalRunGroupDetail | null>(null);
@@ -104,6 +107,9 @@ export default function V5ResultsPage({ preferredGroupId = "" }: { preferredGrou
   const selectedChildRef = useRef("");
   const detailRef = useRef<V5FormalRunGroupDetail | null>(null);
   const timer = useRef<number | null>(null);
+  const queryGroups = (options: Parameters<typeof listV5FormalRunGroupSummaries>[0]) => projectId
+    ? listWorkspaceRuns({ ...options, project_id: projectId })
+    : listV5FormalRunGroupSummaries(options);
 
   useEffect(() => {
     void refreshSelectorGroups();
@@ -122,7 +128,7 @@ export default function V5ResultsPage({ preferredGroupId = "" }: { preferredGrou
 
   async function initializeCurrentGroup() {
     const revision = ++initializationRevision.current;
-    const requested = window.localStorage.getItem(recentGroupKey) || preferredGroupId || "";
+    const requested = workbench ? preferredGroupId || (!projectId && window.localStorage.getItem(recentGroupKey)) || "" : window.localStorage.getItem(recentGroupKey) || preferredGroupId || "";
     if (requested) {
       setNotice("");
       const loaded = await loadGroup(requested);
@@ -133,7 +139,7 @@ export default function V5ResultsPage({ preferredGroupId = "" }: { preferredGrou
     }
 
     try {
-      const page = await listV5FormalRunGroupSummaries({ limit: 1, offset: 0, include_tests: false });
+      const page = await queryGroups({ limit: 1, offset: 0, include_tests: false });
       if (revision !== initializationRevision.current || selectedGroupRef.current) return;
       if (page.items[0]) await loadGroup(page.items[0].run_group_id);
       else clearSelection();
@@ -145,7 +151,7 @@ export default function V5ResultsPage({ preferredGroupId = "" }: { preferredGrou
   async function refreshSelectorGroups() {
     setSelectorBusy(true);
     try {
-      const page = await listV5FormalRunGroupSummaries({ limit: 100, offset: 0, include_tests: false });
+      const page = await queryGroups({ limit: 100, offset: 0, include_tests: false });
       setSelectorGroups(page.items);
       setSelectorError("");
     } catch (caught) {
@@ -159,7 +165,7 @@ export default function V5ResultsPage({ preferredGroupId = "" }: { preferredGrou
     const revision = ++historyRevision.current;
     setHistoryBusy(true);
     try {
-      const page = await listV5FormalRunGroupSummaries({
+      const page = await queryGroups({
         limit: 20,
         offset,
         include_tests: includeTests,
@@ -493,11 +499,15 @@ export default function V5ResultsPage({ preferredGroupId = "" }: { preferredGrou
   const selectedMethodNames = selectedSelectorGroup?.method_names
     ?? selectedGroup?.plan?.methods.map((method) => method.display_name)
     ?? [];
+  const management = selectedGroup?.v6?.research_object === "management_committee";
+  const scenarioApplicable = management || detail?.children.some(hasBusinessNetworkEvents);
   return <section className="page-grid v5-results-page" data-testid="v5-results-page">
-    <article className="final-card wide page-hero">
+    {(!workbench || notice || error || childError || selectedGroup) && <article className="final-card wide page-hero">
+      {!workbench && <>
       <p className="eyebrow">V5 正式实验结果</p>
       <h2>结果与产物</h2>
       <p>结果来自已持久化的 V5 Formal RunGroup 与真实运行产物；浏览器不会获得本地输出路径。</p>
+      </>}
       {notice && <p className="notice">{notice}</p>}
       {error && <p className="file-error">{error}</p>}
       {childError && <p className="file-error">子实验详情错误：{childError}</p>}
@@ -506,7 +516,7 @@ export default function V5ResultsPage({ preferredGroupId = "" }: { preferredGrou
         <button type="button" onClick={() => void cleanupCurrentGroup(true)} disabled={cleanupBusy}>当前组清理预演</button>
         <button type="button" onClick={() => void cleanupCurrentGroup(false)} disabled={cleanupBusy}>删除当前组</button>
       </div>}
-    </article>
+    </article>}
     <article className="final-card wide run-group-picker-card" data-testid="v5-run-group-picker">
       <div className="section-heading">
         <div>
@@ -532,7 +542,15 @@ export default function V5ResultsPage({ preferredGroupId = "" }: { preferredGrou
       {selectorError && <p className="file-error">运行记录列表错误：{selectorError}</p>}
     </article>
     {selectedGroup && <V5ResultsDashboard
+      key={selectedGroup.run_group_id}
       group={selectedGroup}
+      workbench={workbench}
+      initialTab={initialTab}
+      scenario={workbench && scenarioApplicable ? {
+        label: management ? "委员会轮换" : "网络扰动",
+        content: <ScenarioResultsPanel children={detail?.children ?? []} selectedChild={selectedChild} selectedChildId={selectedChildId}
+          onSelect={(childId) => void loadChild(selectedGroup.run_group_id, childId)} />,
+      } : undefined}
       aggregate={aggregate}
       children={detail?.children ?? []}
       analysis={analysis}
@@ -548,6 +566,7 @@ export default function V5ResultsPage({ preferredGroupId = "" }: { preferredGrou
       onRestoreStorage={() => void restoreStorage()}
       storageBusyAction={storageBusyAction}
     />}
+    {!workbench && <ScenarioResult child={selectedChild} />}
     <details className="v5-legacy-results-details">
       <summary>高级 / 旧版完整详细视图</summary>
     {selectedGroup && <V5GroupSummary group={selectedGroup} aggregate={aggregate} children={detail?.children ?? []} />}
@@ -607,6 +626,19 @@ export default function V5ResultsPage({ preferredGroupId = "" }: { preferredGrou
       </tbody></table></div> : <p className="muted">暂无符合条件的 V5 正式实验组。</p>}
       <div className="button-row"><button type="button" disabled={offset === 0} onClick={() => { invalidateHistoryRequest(); setOffset(Math.max(0, offset - 20)); }}>上一页</button><span>{total ? `${offset + 1}–${Math.min(offset + groups.length, total)} / ${total}` : "0 / 0"}</span><button type="button" disabled={offset + 20 >= total} onClick={() => { invalidateHistoryRequest(); setOffset(offset + 20); }}>下一页</button></div>
     </details>
+  </section>;
+}
+
+function ScenarioResultsPanel({ children, selectedChild, selectedChildId, onSelect }: {
+  children: V5FormalChildRun[]; selectedChild: V5FormalChildRun | null; selectedChildId: string; onSelect: (id: string) => void;
+}) {
+  const candidates = children.filter((child) => child.v6);
+  return <section className="wb-stack">
+    <label><span>专项分析子实验</span><select aria-label="专项分析子实验" value={selectedChildId} onChange={(event) => onSelect(event.target.value)}>
+      <option value="" disabled>选择子实验</option>
+      {candidates.map((child) => <option key={child.child_run_id} value={child.child_run_id}>{child.method.display_name} · seed {child.seed} · repeat {child.repeat_index + 1}{child.scan_value ? " · " + child.scan_value : ""} · {statusLabel(child.status)}</option>)}
+    </select></label>
+    <ScenarioResult child={selectedChild} peers={children} />
   </section>;
 }
 

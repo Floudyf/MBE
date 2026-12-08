@@ -17,18 +17,16 @@ type Summary = {
   is_test: boolean;
 };
 
-const apiURL = (path: string) => `http://127.0.0.1:8000${path}`;
-
 async function testRecord(request: APIRequestContext): Promise<Summary> {
   const read = async () => {
-    const response = await request.get(apiURL("/api/v5/formal/run-groups/summaries?limit=20&include_tests=true"));
+    const response = await request.get("/api/v5/formal/run-groups/summaries?limit=20&include_tests=true");
     expect(response.ok()).toBeTruthy();
     return (await response.json()).items as Summary[];
   };
   const existing = (await read()).find((item) => item.is_test);
   if (existing) return existing;
 
-  const catalogResponse = await request.get(apiURL("/api/v5/plugins?backend=real_cluster"));
+  const catalogResponse = await request.get("/api/v5/plugins?backend=real_cluster");
   expect(catalogResponse.ok()).toBeTruthy();
   const catalog = (await catalogResponse.json()).items as Array<{ category: string; plugin_id: string; default_config: Record<string, unknown> }>;
   const pluginSelections = Array.from(new Map(catalog.map((item) => [item.category, item])).values()).map((item) => ({
@@ -40,7 +38,7 @@ async function testRecord(request: APIRequestContext): Promise<Summary> {
   expect(workload).toBeTruthy();
   workload!.plugin_id = "deterministic_signed_synthetic";
   workload!.config = { ...workload!.config, cross_shard_ratio: 0, timeout_every: 0 };
-  const created = await request.post(apiURL("/api/v5/formal/run-groups"), {
+  const created = await request.post("/api/v5/formal/run-groups", {
     data: {
       execution_backend: "real_cluster",
       plan: {
@@ -65,10 +63,10 @@ async function testRecord(request: APIRequestContext): Promise<Summary> {
       },
     },
   });
-  expect(created.ok()).toBeTruthy();
+  expect(created.ok(), await created.text()).toBeTruthy();
   const groupId = (await created.json()).run_group_id as string;
   await expect.poll(async () => {
-    const detail = await request.get(apiURL(`/api/v5/formal/run-groups/${groupId}`));
+    const detail = await request.get(`/api/v5/formal/run-groups/${groupId}`);
     return detail.ok() ? (await detail.json()).group.status : "";
   }, { timeout: 180_000 }).toMatch(/^(completed|completed_with_failures|failed|cancelled)$/);
   const record = (await read()).find((item) => item.run_group_id === groupId && item.is_test);
@@ -88,7 +86,7 @@ function summaryRequest(response: import("@playwright/test").Response, groupId: 
 
 test("results history is collapsed, filters real summaries, and keeps current detail above it", async ({ page, request }) => {
   const record = await testRecord(request);
-  await page.goto("/?e2e=1");
+  await page.goto("/?workspace=legacy&e2e=1");
   await page.getByTestId("primary-navigation").getByRole("button", { name: "③ 结果与产物" }).click();
   const history = page.getByTestId("v5-run-group-list");
   await expect(history).not.toHaveAttribute("open", "");
@@ -160,7 +158,7 @@ test("latest history response wins when include-tests changes quickly", async ({
     }
     await route.fulfill({ contentType: "application/json", body: JSON.stringify({ items: [record], total: 1, next_cursor: null }) });
   });
-  await page.goto("/");
+  await page.goto("/?workspace=legacy");
   await page.getByTestId("primary-navigation").getByRole("button", { name: "③ 结果与产物" }).click();
   const history = page.getByTestId("v5-run-group-list");
   await history.locator("summary").click();
@@ -217,7 +215,7 @@ test("results page exposes legacy saved-config scan and dry-run cleanup evidence
     });
   });
 
-  await page.goto("/");
+  await page.goto("/?workspace=legacy");
   await page.getByTestId("primary-navigation").getByRole("button", { name: "③ 结果与产物", exact: true }).click();
   const history = page.getByTestId("v5-run-group-list");
   await history.locator("summary").click();
@@ -363,7 +361,7 @@ test("child detail exposes artifact contract missing evidence", async ({ page })
     return route.fulfill({ status: 404, json: { detail: "unexpected V5 formal endpoint" } });
   });
 
-  await page.goto("/");
+  await page.goto("/?workspace=legacy");
   await page.getByTestId("primary-navigation").getByRole("button", { name: "③ 结果与产物", exact: true }).click();
   await expect(page.getByTestId("v5-results-page")).toBeVisible();
   const legacy = page.locator("details.v5-legacy-results-details");

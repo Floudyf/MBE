@@ -3,7 +3,7 @@ import { expect, test } from "@playwright/test";
 for (const viewport of [{ width: 1440, height: 900 }, { width: 1280, height: 800 }, { width: 1024, height: 768 }, { width: 1920, height: 1080 }]) {
   test(`V5 Chinese primary pages fit ${viewport.width}x${viewport.height}`, async ({ page }) => {
     await page.setViewportSize(viewport);
-    await page.goto("/");
+    await page.goto("/?workspace=legacy");
     const nav = page.getByTestId("primary-navigation");
     const pages: Array<{ index: number; testId: string; label: string }> = [
       { index: 0, testId: "v5-method-design-page", label: "method design" },
@@ -22,7 +22,7 @@ for (const viewport of [{ width: 1440, height: 900 }, { width: 1280, height: 800
 
 test("V5 method design page exposes workflow information architecture", async ({ page }) => {
   await page.setViewportSize({ width: 1440, height: 900 });
-  await page.goto("/");
+  await page.goto("/?workspace=legacy");
   await expect(page.getByTestId("v5-method-design-page")).toBeVisible();
   await expect(page.locator(".v5-method-steps")).toHaveCount(0);
   await expect(page.getByText("实验矩阵")).toHaveCount(0);

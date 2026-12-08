@@ -329,6 +329,7 @@ type NodeRuntime struct {
 	node                         NodePlan
 	peers                        []p2p.Peer
 	transport                    *p2p.Transport
+	v6ObserveNetwork             bool
 	consensus                    *pbft.State
 	sendToNodeHook               func(context.Context, string, p2p.MessageEnvelope) error
 	pool                         *mempool.Mempool
@@ -491,6 +492,24 @@ func RunNode(ctx context.Context, plan Plan, nodeID string) error {
 		return err
 	}
 	defer r.Stop()
+	networkEvents, err := NetworkDelayEvents(plan.FaultPlan)
+	if err != nil {
+		return err
+	}
+	if len(networkEvents) != 0 {
+		eventCtx, cancel := context.WithCancel(ctx)
+		done := make(chan struct{})
+		defer func() {
+			cancel()
+			<-done
+		}()
+		go func() {
+			defer close(done)
+			if err := r.runNetworkScenario(eventCtx, networkEvents); err != nil && eventCtx.Err() == nil {
+				fmt.Fprintln(os.Stderr, "network scenario:", err)
+			}
+		}()
+	}
 	if err := r.writeReady(); err != nil {
 		return err
 	}
@@ -501,6 +520,7 @@ func RunNode(ctx context.Context, plan Plan, nodeID string) error {
 	defer ticker.Stop()
 	statusInterval := runtimeStatusWriteInterval(interval)
 	lastStatusWrite := time.Time{}
+	var lastScenarioHeight uint64
 	lastOnlineTelemetryV1 := time.Time{} // MBE_MT_ONLINE_FIX_V1 lightweight sidecar
 	onlineTelemetryEnabledV1 := false
 	if r.node.Leader {
@@ -520,6 +540,9 @@ func RunNode(ctx context.Context, plan Plan, nodeID string) error {
 				r.propose(ctx)
 			}
 		case <-ticker.C:
+			if plan.ScenarioHeightClock {
+				lastScenarioHeight = r.writeScenarioHeight(lastScenarioHeight)
+			}
 			r.porygonV54SweepLocalLease()
 			r.retryPendingRelays()
 			r.retryPendingCrossShardMessages(ctx)
@@ -1318,6 +1341,10 @@ func newNodeRuntime(plan Plan, node NodePlan) (*NodeRuntime, error) {
 	}
 	r.transport = plugins.Network.CreateTransport(NetworkInput{NodeID: node.NodeID, ListenAddr: node.ListenAddr, Peers: peers, Handler: r.handle})
 	r.transport.SetFaultPolicy(plugins.Fault.Policy(plan.FaultPlan))
+	r.v6ObserveNetwork = os.Getenv("MBE_V6_LIVE_OBSERVATION") == "1"
+	if r.v6ObserveNetwork {
+		r.transport.Log.EnableApplicationTraffic()
+	}
 	return r, nil
 }
 
@@ -1759,36 +1786,43 @@ func (r *NodeRuntime) admitTransaction(item tx.SignedTransaction) error {
 // before this function returns and before the transport writes admission ACK.
 // This preserves the original local-admit + full-fanout success condition.
 func (r *NodeRuntime) gossipAdmissionFanV1(ctx context.Context, item tx.SignedTransaction) error {
-    msg, err := p2p.NewEnvelope(p2p.MessageTXGossip, r.node.NodeID, "", r.node.ShardID, 0, 0, 0, item)
-    if err != nil { return err }
-    peerIDs := make([]string, 0, len(r.transport.Peers))
-    for peerID, peer := range r.transport.Peers {
-        // Same predicate as Transport.Broadcast; no changes to target set.
-        if msg.ShardID != "" && peer.ShardID != "" && peer.ShardID != msg.ShardID {
-            continue
-        }
-        peerIDs = append(peerIDs, peerID)
-    }
-    type sendResult struct { index int; err error }
-    completed := make(chan sendResult, len(peerIDs))
-    for index, peerID := range peerIDs {
-        go func(index int, peerID string) {
-            next := msg
-            next.ToNode = peerID
-            // Transport.Send remains responsible for per-peer locking,
-            // envelope finalization, fault policy and bounded retries.
-            completed <- sendResult{index: index, err: r.transport.Send(ctx, peerID, next)}
-        }(index, peerID)
-    }
-    errorsByOrder := make([]error, len(peerIDs))
-    for range peerIDs {
-        result := <-completed
-        errorsByOrder[result.index] = result.err
-    }
-    for _, sendErr := range errorsByOrder {
-        if sendErr != nil { return sendErr }
-    }
-    return nil
+	msg, err := p2p.NewEnvelope(p2p.MessageTXGossip, r.node.NodeID, "", r.node.ShardID, 0, 0, 0, item)
+	if err != nil {
+		return err
+	}
+	peerIDs := make([]string, 0, len(r.transport.Peers))
+	for peerID, peer := range r.transport.Peers {
+		// Same predicate as Transport.Broadcast; no changes to target set.
+		if msg.ShardID != "" && peer.ShardID != "" && peer.ShardID != msg.ShardID {
+			continue
+		}
+		peerIDs = append(peerIDs, peerID)
+	}
+	type sendResult struct {
+		index int
+		err   error
+	}
+	completed := make(chan sendResult, len(peerIDs))
+	for index, peerID := range peerIDs {
+		go func(index int, peerID string) {
+			next := msg
+			next.ToNode = peerID
+			// Transport.Send remains responsible for per-peer locking,
+			// envelope finalization, fault policy and bounded retries.
+			completed <- sendResult{index: index, err: r.transport.Send(ctx, peerID, next)}
+		}(index, peerID)
+	}
+	errorsByOrder := make([]error, len(peerIDs))
+	for range peerIDs {
+		result := <-completed
+		errorsByOrder[result.index] = result.err
+	}
+	for _, sendErr := range errorsByOrder {
+		if sendErr != nil {
+			return sendErr
+		}
+	}
+	return nil
 }
 
 func (r *NodeRuntime) gossip(ctx context.Context, item tx.SignedTransaction) error {
@@ -8066,6 +8100,9 @@ func (r *NodeRuntime) writeRuntimeStatus() error {
 	// change to OC/ESC scheduling, CTx/ITx or Proposal.U is made here.
 	if r.plugins.BlockProducer != nil && r.plugins.BlockProducer.ID() == porygonBlockProducerID {
 		status["porygon_pending_protocol_work"] = r.porygonPaperMaintenanceReady(committedHeight + 1)
+	}
+	if r.v6ObserveNetwork {
+		r.writeApplicationTrafficObservation()
 	}
 	return SaveJSON(filepath.Join(r.node.DataDir, "node_runtime_status.json"), status)
 }

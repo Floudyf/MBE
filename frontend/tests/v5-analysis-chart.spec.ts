@@ -79,7 +79,7 @@ async function openResults(page: Page) {
     if (url.pathname.endsWith(`/run-groups/${group.run_group_id}`)) return route.fulfill({ json: { group, children: [] } });
     return route.fulfill({ status: 404, json: { detail: "unexpected V5 formal endpoint" } });
   });
-  await page.goto("/");
+  await page.goto("/?workspace=legacy");
   await page.getByTestId("primary-navigation").getByRole("button", { name: "③ 结果与产物", exact: true }).click();
   await expect(page.getByTestId("v5-results-page")).toBeVisible();
   const legacy = page.locator("details.v5-legacy-results-details");
@@ -238,7 +238,7 @@ async function openV2SevenMethodResults(page: Page) {
     if (url.pathname.endsWith(`/run-groups/${group.run_group_id}`)) return route.fulfill({ json: { group: { ...group, total_child_runs: 7, completed_child_runs: 7 }, children: [] } });
     return route.fulfill({ status: 404, json: { detail: "unexpected V5 formal endpoint" } });
   });
-  await page.goto("/");
+  await page.goto("/?workspace=legacy");
   await page.getByTestId("primary-navigation").getByRole("button", { name: "③ 结果与产物", exact: true }).click();
   await expect(page.getByTestId("v5-results-page")).toBeVisible();
   const legacy = page.locator("details.v5-legacy-results-details");
@@ -316,7 +316,7 @@ async function openBatchSIComparisonResults(page: Page) {
     if (url.pathname.endsWith(`/run-groups/${group.run_group_id}`)) return route.fulfill({ json: { group: { ...group, total_child_runs: 2, completed_child_runs: 2 }, children: [] } });
     return route.fulfill({ status: 404, json: { detail: "unexpected V5 formal endpoint" } });
   });
-  await page.goto("/");
+  await page.goto("/?workspace=legacy");
   await page.getByTestId("primary-navigation").getByRole("button", { name: "③ 结果与产物", exact: true }).click();
   await expect(page.getByTestId("v5-results-page")).toBeVisible();
   const legacy = page.locator("details.v5-legacy-results-details");

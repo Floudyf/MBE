@@ -1,3 +1,5 @@
+import type { V6ExperimentMetadata } from "./v6/api";
+
 // MBE_V5_RESULTS_UI_TRUTH_CN_FINAL_20260814_V5
 const configuredBaseURL = import.meta.env.VITE_API_BASE_URL;
 
@@ -1327,6 +1329,7 @@ export type V5FormalExperimentPlan = {
 };
 export type V5FormalRunRequest = { execution_backend: "preview" | "simulation" | "real_cluster"; plan: V5FormalExperimentPlan };
 export type V5FormalMatrixRow = {
+  v6?: V6ExperimentMetadata;
   child_run_id: string;
   suite_type: V5FormalSuite;
   method: V5FormalMethod;
@@ -1418,6 +1421,7 @@ export type V5FormalChildRun = V5FormalMatrixRow & {
   comparison_eligibility_status?: string;
 };
 export type V5FormalRunGroup = {
+  v6?: V6ExperimentMetadata;
   run_group_id: string;
   status: string;
   execution_backend: string;
@@ -1530,7 +1534,7 @@ export type V5ArtifactStorageGroup = {
   schema_version: string; run_group_id: string; group_status: string; operation_ready: boolean; child_count: number; run_dir_child_count?: number; unavailable_child_count?: number; managed_child_count: number; ntfs_compressed_child_count: number; archived_child_count: number; cold_archive_child_count: number; archive_online_child_count: number; restorable_child_count: number; restored_child_count: number; known_effective_child_count?: number; unmeasured_effective_child_count?: number;
   original_logical_bytes: number; known_original_logical_bytes?: number; current_effective_bytes: number | null; current_known_effective_bytes?: number; archive_bytes: number; saved_bytes: number | null; saving_ratio: number | null; known_saved_bytes?: number; known_saving_ratio?: number | null; artifact_storage_job?: V5ArtifactStorageJob | null; children: V5ArtifactStorageChild[]; formal_eligibility_affected: boolean; operation?: string; operation_errors?: Array<{ child_run_id?: string; error: string }>; operation_skipped?: Array<{ child_run_id?: string; reason: string }>; delete_raw_requested?: boolean; compression_level?: number;
 };
-export type V5FormalRunGroupSummary = { run_group_id: string; status: string; plan_name: string; execution_backend: string; runtime_truth: string; created_at?: string; updated_at?: string; finished_at?: string | null; total_child_runs: number; completed_child_runs: number; failed_child_runs: number; suite_names: string[]; method_names: string[]; method_ids: string[]; aggregate?: V5FormalAggregate; source_label: "user" | "e2e" | "script"; tags: string[]; is_test: boolean };
+export type V5FormalRunGroupSummary = { v6?: V6ExperimentMetadata; run_group_id: string; status: string; plan_name: string; execution_backend: string; runtime_truth: string; created_at?: string; updated_at?: string; finished_at?: string | null; total_child_runs: number; completed_child_runs: number; failed_child_runs: number; suite_names: string[]; method_names: string[]; method_ids: string[]; aggregate?: V5FormalAggregate; source_label: "user" | "e2e" | "script"; tags: string[]; is_test: boolean };
 export type V5FormalRunGroupSummaryPage = { items: V5FormalRunGroupSummary[]; total: number; next_cursor: string | null };
 export type V5CleanupReport = {
   schema_version: string;
@@ -1778,7 +1782,7 @@ export async function cleanupV5LegacySavedConfigs(dryRun = true): Promise<V5Clea
   return request<V5CleanupReport>(`/api/v5/formal/cleanup/legacy-saved-configs?dry_run=${String(dryRun)}`, { method: "POST" });
 }
 
-async function request<T = unknown>(path: string, init?: RequestInit): Promise<T> {
+export async function request<T = unknown>(path: string, init?: RequestInit): Promise<T> {
   const response = await fetch(`${requestBaseURL}${path}`, init);
   if (!response.ok) {
     const body = await response.text();

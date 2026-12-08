@@ -6,6 +6,7 @@ from pathlib import Path
 
 from backend.app.models.v5_compiled_run_plan import V5CompiledNodeConfig, V5CompiledRunPlan
 from backend.app.models.v5_experiment_spec import V5ExperimentSpec
+from backend.app.services.v5_node_layout import business_layout
 from backend.app.services.v5_compatibility_engine import V5CompatibilityError, validate, validate_materialized_workload
 from backend.app.services.v5_plugin_manifest_store import STORE
 from backend.app.services import v5_workload_data_plane as workload_plane
@@ -13,6 +14,9 @@ from backend.app.services.v5_workload_data_plane import WorkloadPreviewRequest
 from backend.app.services.v5_txallo_history_ratio_v21 import compile_txallo_history
 from backend.app.services.mv_txallo_input_v1 import compile_v4_txallo_inputs  # MBE_MV_COMPAT_V1
 from backend.app.services.v5_txallo_dynamic_blocks_v222 import compile_txallo_dynamic_blocks
+from backend.app.services.v6_management_research import (
+    RESEARCH_CONFIG, RESEARCH_REQUESTS_CSV, RESEARCH_RISK_CSV, RESEARCH_RUNTIME_SUMMARY, RESEARCH_STREAMS, RESEARCH_SUMMARY,
+)
 
 
 EXPECTED_ARTIFACTS = [
@@ -153,6 +157,9 @@ def compile_plan(spec: V5ExperimentSpec, run_dir: Path, *, source_saved_config_i
     if not compatibility.valid:
         raise V5CompatibilityError(compatibility.blockers)
     normalized = spec.model_dump()
+    management = normalized.get("v6_management")
+    if management is None:
+        normalized.pop("v6_management", None)
     raw = json.dumps(normalized, sort_keys=True, separators=(",", ":"))
     digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()
     profile = {}
@@ -164,43 +171,20 @@ def compile_plan(spec: V5ExperimentSpec, run_dir: Path, *, source_saved_config_i
     # MBE_PORYGON_UNIFIED_SHARD_V10_20260921: topology.shards is the authoritative Porygon execution-shard count.
     block_executor_id = profile.get("block_executor", {}).get("plugin_id")
     porygon_selected = block_executor_id == "porygon_block_executor"
-    calvin_selected = block_executor_id in {"calvin_block_executor", "stateless_calvin_block_executor"}
-    # MBE_OPTME_V22_GLOBAL_ORDER_DOMAIN: topology.shards remains the logical state-partition count; both OptME cards use one unchanged PBFT ordering domain.
-    optme_selected = block_executor_id in {"optme_block_executor", "stateless_optme_block_executor"}
     if porygon_selected:
         for category in ("scheduler", "block_executor", "cross_shard"):
             if category in profile:
                 profile[category]["config"] = dict(profile[category].get("config") or {})
                 profile[category]["config"]["execution_shard_count"] = spec.topology.shards
-    nodes: list[V5CompiledNodeConfig] = []
-    all_node_ids = [f"n{index}" for index in range(spec.topology.nodes)]
-    for index in range(spec.topology.nodes):
-        execution_shard_index = index // spec.topology.validators_per_shard
-        execution_shard_id = f"s{execution_shard_index}"
-        node_id = f"n{index}"
-        if porygon_selected:
-            validators = list(all_node_ids)
-            shard_id = "porygon-global"
-            consensus_domain_id = "porygon-global"
-            leader = index == 0
-        elif calvin_selected:
-            # Calvin requires one globally agreed serial order while state remains
-            # partitioned by execution_shard_id. Existing method topologies are unchanged.
-            validators = list(all_node_ids)
-            shard_id = "calvin-global"
-            consensus_domain_id = "calvin-global"
-            leader = index == 0
-        elif optme_selected:
-            validators = list(all_node_ids)
-            shard_id = "optme-global"
-            consensus_domain_id = "optme-global"
-            leader = index == 0
-        else:
-            validators = [f"n{execution_shard_index * spec.topology.validators_per_shard + offset}" for offset in range(spec.topology.validators_per_shard)]
-            shard_id = execution_shard_id
-            consensus_domain_id = shard_id
-            leader = node_id == validators[0]
-        nodes.append(V5CompiledNodeConfig(node_id=node_id, shard_id=shard_id, execution_shard_id=execution_shard_id, consensus_domain_id=consensus_domain_id, role="leader" if leader else "validator", leader=leader, listen_addr="127.0.0.1:0", data_dir=str(run_dir / "nodes" / node_id), validators=validators, plugin_profile=profile))
+    nodes = [
+        V5CompiledNodeConfig(
+            node_id=item.id, shard_id=item.consensus_domain,
+            execution_shard_id=item.execution_domain, consensus_domain_id=item.consensus_domain,
+            role=item.role, leader=item.leader, listen_addr="127.0.0.1:0",
+            data_dir=str(run_dir / "nodes" / item.id), validators=item.validators, plugin_profile=profile,
+        )
+        for item in business_layout(spec.topology, block_executor_id)
+    ]
     snapshot = [STORE.get(item.plugin_id).model_dump() | {"selected_config": profile[item.category]["config"]} for item in compatibility.resolved_plugins]
     workload = _compile_workload_plan(spec, profile, run_dir)
     materialized_blockers = validate_materialized_workload(spec, profile, workload)
@@ -273,7 +257,49 @@ def compile_plan(spec: V5ExperimentSpec, run_dir: Path, *, source_saved_config_i
             for node in nodes
             for artifact in BLOCK_STM_NODE_ARTIFACTS
         ]
+    network_scenario = bool(spec.fault_policy.get("v6_delay_events"))
+    if network_scenario:
+        expected_artifacts += ["v6_scenario_clock.json"]
+        expected_artifacts += [f"nodes/{node.node_id}/v6_network_events.jsonl" for node in nodes]
+    resources = compatibility.resource_estimate
+    if management is not None:
+        candidate_count = management["candidate_count"]
+        if len(nodes) + candidate_count > resources["max_total_processes"]:
+            raise V5CompatibilityError(["management topology exceeds physical process budget"])
+        resources = {
+            **resources,
+            "management_processes": candidate_count,
+            "estimated_processes": len(nodes) + candidate_count + 1,
+            "estimated_ports": 2 * len(nodes) + candidate_count,
+        }
+        expected_artifacts += [
+            "management/evidence.json",
+            "management/consumer.json",
+            "management/business_consumer.json",
+            "management/events.jsonl",
+            "management/availability.jsonl",
+            "management/processes.json",
+            "management/genesis.json",
+            "management/scene_probes.json",
+            "nodes/*/management_scene.json",
+        ]
+        if management.get("research") is not None:
+            expected_artifacts += [RESEARCH_CONFIG, RESEARCH_RUNTIME_SUMMARY, RESEARCH_SUMMARY, RESEARCH_REQUESTS_CSV, RESEARCH_RISK_CSV]
+            expected_artifacts.extend(
+                path for key, path in RESEARCH_STREAMS.items()
+                if key != "policy_decisions" or management.get("method") is not None
+            )
     artifact_contract = compile_artifact_contract(expected_artifacts, nodes)
+    if management is not None or network_scenario:
+        identity = {
+            "schema": "mbe_v6_scenario_compiled_identity_v1",
+            "experiment": normalized,
+            "resolved_plugins": snapshot,
+            "materialized_workload_sha256": workload.get("materialized_sha256"),
+            "artifact_contract_version": 2,
+            "management_quorum": "strict_supermajority_with_certified_handoff_v1",
+        }
+        digest = hashlib.sha256(json.dumps(identity, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
     return V5CompiledRunPlan(
         plan_id=f"v5plan_{digest[:16]}", plan_digest=digest,
         execution_backend=spec.execution_backend, duration_ms=spec.duration_ms,
@@ -282,11 +308,21 @@ def compile_plan(spec: V5ExperimentSpec, run_dir: Path, *, source_saved_config_i
         method_config_id=spec.method_config_id,
         experiment_spec=normalized, plugin_snapshot=snapshot, node_configs=nodes,
         workload_plan=workload, fault_plan=spec.fault_policy,
+        v6_management=management,
         expected_artifacts=expected_artifacts,
         artifact_contract_version=2,
         artifact_contract=artifact_contract,
-        resource_estimate=compatibility.resource_estimate,
+        resource_estimate=resources,
     )
+
+
+def synthetic_cross_shard_ratio(config: dict, shards: int) -> float:
+    ratio = float(config.get("cross_shard_ratio", 0.0))
+    if not 0 <= ratio <= 1:
+        raise ValueError("cross_shard_ratio must be between 0 and 1")
+    if ratio > 0 and shards < 2:
+        raise ValueError("cross_shard_ratio requires at least 2 shards")
+    return ratio
 
 
 def _compile_workload_plan(spec: V5ExperimentSpec, profile: dict[str, dict], run_dir: Path) -> dict[str, object]:
@@ -295,11 +331,7 @@ def _compile_workload_plan(spec: V5ExperimentSpec, profile: dict[str, dict], run
         raise ValueError("normalized workload_source is required")
     if source.source_type == "synthetic":
         workload_config = profile["workload"]["config"]
-        ratio = float(workload_config.get("cross_shard_ratio", 0.0))
-        if not 0 <= ratio <= 1:
-            raise ValueError("cross_shard_ratio must be between 0 and 1")
-        if ratio > 0 and spec.topology.shards < 2:
-            raise ValueError("cross_shard_ratio requires at least 2 shards")
+        ratio = synthetic_cross_shard_ratio(workload_config, spec.topology.shards)
         return workload_config | {
             "compiled_workload_plan_version": "mbe_compiled_workload_plan_v1",
             "plugin_id": "deterministic_signed_synthetic",

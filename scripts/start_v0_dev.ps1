@@ -2,7 +2,9 @@
 param(
     [switch]$SkipToolInstall,
     [switch]$SkipDependencyInstall,
-    [switch]$EnableBackendReload
+    [switch]$EnableBackendReload,
+    [ValidateRange(1024, 65535)][int]$BackendPort = 8000,
+    [ValidateRange(1024, 65535)][int]$FrontendPort = 5173
 )
 
 $ErrorActionPreference = "Stop"
@@ -424,8 +426,9 @@ try {
     if ($goBin) { $env:Path = "$goBin;$env:Path" }
     Write-Ok "Using Go $($go.Version): $($go.File)"
 
-    $backendUrl = "http://127.0.0.1:8000/health"
-    $frontendUrl = "http://127.0.0.1:5173"
+    if ($BackendPort -eq $FrontendPort) { throw "Backend and frontend ports must be different." }
+    $backendUrl = "http://127.0.0.1:$BackendPort/health"
+    $frontendUrl = "http://127.0.0.1:$FrontendPort"
     $rootLiteral = Quote-PowerShell $projectRoot
     $venvPythonLiteral = Quote-PowerShell $venvPython
     $npmLiteral = Quote-PowerShell $npmPath
@@ -433,10 +436,10 @@ try {
 
     $backendAlreadyReady = Test-Url $backendUrl
     if ($backendAlreadyReady) {
-        Write-Ok "Backend is already running; reusing port 8000"
+        Write-Ok "Backend is already running; reusing port $BackendPort"
     } else {
-        $backendPid = Get-ListeningProcessId 8000
-        if ($backendPid) { throw "Port 8000 is occupied by PID $backendPid, but the MBE health endpoint is not responding." }
+        $backendPid = Get-ListeningProcessId $BackendPort
+        if ($backendPid) { throw "Port $BackendPort is occupied by PID $backendPid, but the MBE health endpoint is not responding." }
         $backendReloadFlag = ""
         $backendReloadMode = "0"
         if ($EnableBackendReload) {
@@ -444,17 +447,17 @@ try {
             $backendReloadMode = "1"
             Write-Warn "Backend reload is explicitly enabled. Do not start Formal real-cluster experiments in this mode."
         }
-        $backendCommand = "`$env:MBE_V5_BACKEND_RELOAD='$backendReloadMode'; `$env:Path=$pathLiteral; Set-Location -LiteralPath $rootLiteral; & $venvPythonLiteral -m uvicorn backend.app.main:app $($backendReloadFlag)--host 127.0.0.1 --port 8000"
+        $backendCommand = "`$env:MBE_V5_BACKEND_RELOAD='$backendReloadMode'; `$env:Path=$pathLiteral; Set-Location -LiteralPath $rootLiteral; & $venvPythonLiteral -m uvicorn backend.app.main:app $($backendReloadFlag)--host 127.0.0.1 --port $BackendPort"
         Start-Process powershell.exe -ArgumentList "-NoExit", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", $backendCommand
     }
 
     $frontendAlreadyReady = Test-Url $frontendUrl
     if ($frontendAlreadyReady) {
-        Write-Ok "Frontend is already running; reusing port 5173"
+        Write-Ok "Frontend is already running; reusing port $FrontendPort"
     } else {
-        $frontendPid = Get-ListeningProcessId 5173
-        if ($frontendPid) { throw "Port 5173 is occupied by PID $frontendPid, but the MBE frontend is not responding." }
-        $frontendCommand = "`$env:Path=$pathLiteral; Set-Location -LiteralPath $rootLiteral; Set-Location frontend; & $npmLiteral run dev -- --host 127.0.0.1 --port 5173"
+        $frontendPid = Get-ListeningProcessId $FrontendPort
+        if ($frontendPid) { throw "Port $FrontendPort is occupied by PID $frontendPid, but the MBE frontend is not responding." }
+        $frontendCommand = "`$env:MBE_BACKEND_PORT='$BackendPort'; `$env:Path=$pathLiteral; Set-Location -LiteralPath $rootLiteral; Set-Location frontend; & $npmLiteral run dev -- --host 127.0.0.1 --strictPort --port $FrontendPort"
         Start-Process powershell.exe -ArgumentList "-NoExit", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", $frontendCommand
     }
 

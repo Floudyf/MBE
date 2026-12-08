@@ -1,7 +1,8 @@
 import { expect, test } from "@playwright/test";
+import { FORMAL_METHOD_DEFINITIONS } from "../src/v5FormalExperimentCatalog";
 
 test("protects unsaved V5 method changes before entering Run", async ({ page }) => {
-  await page.goto("/");
+  await page.goto("/?workspace=legacy");
   await expect(page.getByTestId("v5-method-category-routing").locator("select")).toContainText("MetaTrack");
   await page.getByTestId("v5-method-name").fill("unsaved method");
   await page.getByTestId("v5-method-category-routing").locator("select").selectOption("metatrack_coaccess_routing");
@@ -16,8 +17,9 @@ test("protects unsaved V5 method changes before entering Run", async ({ page }) 
   await expect(page.getByTestId("v5-formal-run-page")).toBeVisible();
   await expect(page.getByTestId("v5-run-preferred-method")).toContainText("Serial");
   await expect(page.getByTestId("v5-run-preferred-method")).toContainText("Block-STM");
-  await expect(page.getByTestId("v5-run-preferred-method")).toContainText("MetaTrack");
-  await expect(page.getByTestId("v5-run-preferred-method")).toContainText("Metatrack");
+  const currentMethod = FORMAL_METHOD_DEFINITIONS.find(({ methodId }) => methodId === "metatrack_latest");
+  expect(currentMethod).toBeDefined();
+  await expect(page.getByTestId("v5-run-preferred-method")).toContainText(currentMethod!.title);
   await expect(page.getByTestId("v5-run-method-hash_serial").getByRole("checkbox")).toBeChecked();
   await expect(page.getByTestId("v5-run-method-hash_block_stm").getByRole("checkbox")).toBeChecked();
   await expect(page.getByTestId("v5-run-method-metatrack_latest").getByRole("checkbox")).toBeChecked();
@@ -30,7 +32,7 @@ test("consumes a save-and-run navigation command only once", async ({ page, requ
   page.on("request", (entry) => { if (entry.url().includes("/api/v3/saved-configs") && entry.method() === "POST") createCount += 1; });
   let configId = "";
   try {
-    await page.goto("/");
+    await page.goto("/?workspace=legacy");
     await expect(page.getByTestId("v5-method-category-routing").locator("select")).toContainText("MetaTrack");
     await page.getByTestId("v5-method-name").fill(`stale save ${Date.now()}`);
     const validation = page.waitForResponse((response) => response.url().includes("/api/v5/experiment-spec/validate") && response.request().method() === "POST");

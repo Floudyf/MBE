@@ -2,7 +2,7 @@ import { expect, test } from "@playwright/test";
 import { selectOnlyMethod, selectOnlySuite } from "./v5-formal-test-helpers";
 
 test("topology scaling expands explicit topology points and blocks invalid topology", async ({ page }) => {
-  await page.goto("/");
+  await page.goto("/?workspace=legacy");
   await page.getByTestId("primary-navigation").getByRole("button", { name: "② 运行实验" }).click();
   await selectOnlyMethod(page, "hash_serial");
   await selectOnlySuite(page, "topology_scaling");
